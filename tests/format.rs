@@ -276,6 +276,12 @@ register(m, "minimum_add", "The min-plus product of each pair of real matrices: 
     // A parenthesised macro group packs inside its outer lines.
     let src = "fn f() -> bool {\n    matches!(\n        kind,\n        \"a\"\n            | \"b\"\n    )\n}\n";
     assert_eq!(compact(src, 160), "fn f() -> bool {\n    matches!(\n        kind, \"a\" | \"b\"\n    )\n}\n");
+    let fields = "struct Options {\n    a: usize,\n    b: usize,\n    /// Existing input.\n    #[serde(default)]\n    existing: bool, // Keep on this line.\n    c: usize,\n    d: usize,\n}\n";
+    let out = stable(fields, 160);
+    assert!(
+        out.contains("    a: usize, b: usize,\n    /// Existing input.\n    #[serde(default)] existing: bool, // Keep on this line.\n    c: usize, d: usize"),
+        "{out}"
+    );
 }
 
 #[test]
