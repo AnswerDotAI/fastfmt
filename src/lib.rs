@@ -111,6 +111,8 @@ pub fn merge_imports(src: &str) -> String {
 
 pub struct Import { path: String, name: String }
 
+fn binding_name(path: &str) -> &str { path.rsplit("::").next().unwrap().trim_start_matches("r#") }
+
 /// A newline-separated list of qualified paths. Short-name conflicts depend on where the paths are used.
 pub fn import_paths(src: &str) -> Result<Vec<Import>, String> {
     let mut imports: Vec<Import> = vec![];
@@ -122,7 +124,7 @@ pub fn import_paths(src: &str) -> Result<Vec<Import>, String> {
             n.kind() == "scoped_identifier" && n.child_by_field_name("name").is_some_and(|n| n.kind() == "identifier") && !text[n.byte_range()].contains('/')
         }).and_then(|n| path_text(n, &text)).filter(|_| !tree.root_node().has_error() && tree.root_node().named_child_count() == 1)
             .ok_or_else(|| format!("{}: expected a qualified path", line + 1))?;
-        let name = path.rsplit("::").next().unwrap().trim_start_matches("r#").to_string();
+        let name = binding_name(&path).to_string();
         if imports.iter().any(|i| i.path == path) { continue; }
         imports.push(Import { path, name });
     }
@@ -139,17 +141,13 @@ fn use_bindings<'a>(node: Node<'a>, prefix: &str, src: &str, out: &mut Vec<(Stri
             let prefix = if path.is_empty() { "::".to_string() } else { qualify(&path) };
             use_bindings(node.child_by_field_name("list").unwrap(), &prefix, src, out);
         }
-        "use_as_clause" => {
-            let path = node.child_by_field_name("path").and_then(|n| path_text(n, src)).unwrap();
-            let alias = node.child_by_field_name("alias").unwrap();
-            let path = if path == "self" { prefix.to_string() } else { qualify(&path) };
-            out.push((src[alias.byte_range()].trim_start_matches("r#").to_string(), path, alias));
-        }
         _ => {
-            if let Some(path) = path_text(node, src) {
-                let path = if path == "self" { prefix.to_string() } else { qualify(&path) };
-                out.push((path.rsplit("::").next().unwrap().trim_start_matches("r#").to_string(), path, node));
-            }
+            let alias = node.child_by_field_name("alias");
+            let target = if alias.is_some() { node.child_by_field_name("path").unwrap() } else { node };
+            let Some(path) = path_text(target, src) else { return };
+            let path = if path == "self" { prefix.to_string() } else { qualify(&path) };
+            let name = binding_name(alias.map(|a| &src[a.byte_range()]).unwrap_or(&path));
+            out.push((name.to_string(), path, alias.unwrap_or(node)));
         }
     }
 }
@@ -186,7 +184,7 @@ fn module_bindings<'a>(module: Node<'a>, src: &str) -> Vec<(String, String, Node
             use_bindings(item.child_by_field_name("argument").unwrap(), "", src, &mut bindings);
         } else if item.kind() != "macro_definition" {
             if let Some(name) = item.child_by_field_name("alias").or_else(|| item.child_by_field_name("name")) {
-                bindings.push((src[name.byte_range()].trim_start_matches("r#").to_string(), String::new(), name));
+                bindings.push((binding_name(&src[name.byte_range()]).to_string(), String::new(), name));
             }
         }
     }
@@ -194,7 +192,7 @@ fn module_bindings<'a>(module: Node<'a>, src: &str) -> Vec<(String, String, Node
 }
 
 fn import_conflict<'a>(path: &str, bindings: &[(String, String, Node<'a>)]) -> Option<Node<'a>> {
-    let name = path.rsplit("::").next().unwrap().trim_start_matches("r#");
+    let name = binding_name(path);
     bindings.iter().find(|(bound, target, _)| bound == name && target != path).map(|(_, _, node)| *node)
 }
 
@@ -246,7 +244,7 @@ struct CandidateReport { path: String, uses: usize, modules: usize, max_file: us
 /// Types import directly; qualified free-function calls suggest their parent module, never an associated method.
 fn candidate_path<'a>(node: Node, path: &'a str) -> Option<&'a str> {
     let type_name = |name: &str| {
-        let name = name.trim_start_matches("r#");
+        let name = binding_name(name);
         !name.contains('_') && name.chars().next().is_some_and(char::is_uppercase)
     };
     let mut segments = path.rsplit("::");
@@ -306,8 +304,8 @@ fn print_candidates(files: &[PathBuf], json: bool) -> Result<(), String> {
     }).collect();
     rows.sort_by(|a, b| b.uses.cmp(&a.uses).then(a.path.cmp(&b.path)));
     let mut names = HashMap::new();
-    for row in &rows { *names.entry(row.path.rsplit("::").next().unwrap().trim_start_matches("r#")).or_insert(0) += 1; }
-    let shared = |path: &str| names[path.rsplit("::").next().unwrap().trim_start_matches("r#")] > 1;
+    for row in &rows { *names.entry(binding_name(&row.path)).or_insert(0) += 1; }
+    let shared = |path: &str| names[binding_name(path)] > 1;
     if json {
         let output: Vec<_> = rows.iter().map(|row| {
             let files: Vec<_> = row.files.iter().map(|(file, c)| {
