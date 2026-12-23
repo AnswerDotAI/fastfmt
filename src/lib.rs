@@ -8,7 +8,8 @@ use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::{env, fs};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{env, fs, iter, thread};
 use tree_sitter::{Node, Parser, Tree};
 
 const DEFAULT_WIDTH: usize = 160; // when neither --width nor a rustfmt.toml max_width applies
@@ -877,46 +878,67 @@ fn rs_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+const USAGE: &str = "usage: cargo fastfmt [--check] [--width N] [PATH ...]
+       cargo fastfmt shorten IMPORTS_FILE [--check] [--width N] [PATH ...]
+       cargo fastfmt candidates [--json] [PATH ...]";
+
+/// Apply `f` to each item on all cores, since most of the time goes to one rustfmt process per file. Results keep their order.
+fn parallel<'a, T: Sync, R: Send>(items: &'a [T], f: impl Fn(&'a T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let threads = thread::available_parallelism().map_or(1, usize::from).min(items.len());
+    let work = || {
+        iter::from_fn(|| {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            items.get(i).map(|item| (i, f(item)))
+        }).collect::<Vec<_>>()
+    };
+    let mut out: Vec<_> = thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
+    });
+    out.sort_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, result)| result).collect()
+}
+
 pub fn run() -> Result<i32, String> {
-    let mut args: Vec<String> = env::args().skip(1).collect();
-    if args.first().is_some_and(|a| a == "fastfmt") { args.remove(0); } // invoked as `cargo fastfmt`
-    let mode = match args.first().map(String::as_str) { Some("shorten" | "candidates") => args.remove(0), _ => String::new() };
+    let mut args = env::args().skip(1).peekable();
+    args.next_if_eq("fastfmt"); // invoked as `cargo fastfmt`
+    let mode = args.next_if(|a| matches!(a.as_str(), "shorten" | "candidates")).unwrap_or_default();
     let imports = if mode == "shorten" {
-        if args.first().is_none_or(|a| a.starts_with('-')) { return Err("usage: cargo fastfmt shorten IMPORTS_FILE [--check] [--width N] [PATH ...]".into()); }
-        let file = args.remove(0);
+        let file = args.next_if(|a| !a.starts_with('-')).ok_or(USAGE)?;
         let src = fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
         Some(import_paths(&src).map_err(|e| format!("{file}:{e}"))?)
     } else { None };
-    let mut check = false;
-    let mut json = false;
-    let mut width_flag = None;
+    let (mut check, mut json, mut width) = (false, false, None);
     let mut paths: Vec<PathBuf> = vec![];
-    let mut args = args.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--check" => check = true, "--json" => json = true,
-            "--width" => width_flag = Some(args.next().and_then(|w| w.parse::<usize>().ok()).filter(|w| *w > 0).ok_or("--width requires a positive integer")?),
-            p => paths.push(p.into())
+            "-h" | "--help" => { println!("{USAGE}"); return Ok(0); }
+            "--json" if mode == "candidates" => json = true,
+            "--check" if mode != "candidates" => check = true,
+            "--width" if mode != "candidates" => {
+                width = Some(args.next().and_then(|w| w.parse().ok()).filter(|w| *w > 0).ok_or("--width requires a positive integer")?);
+            }
+            a if a.starts_with('-') => return Err(USAGE.into()),
+            _ => paths.push(a.into()),
         }
     }
-    if mode == "candidates" && (check || width_flag.is_some()) { return Err("usage: cargo fastfmt candidates [--json] [PATH ...]".into()); }
-    if json && mode != "candidates" { return Err("--json is only supported by candidates".into()); }
     if paths.is_empty() { paths.push(".".into()) }
     let mut files = vec![];
     for path in &paths { rs_files(path, &mut files)?; }
     files.sort();
     files.dedup();
     if mode == "candidates" { print_candidates(&files, json)?; return Ok(0); }
-    let mut changes = vec![];
     let mut configs = HashMap::new();
-    for f in &files {
+    let jobs = files.iter().map(|f| Ok((f, config_for(f, &mut configs).map_err(|e| format!("{}:{e}", f.display()))?))).collect::<Result<Vec<_>, String>>()?;
+    let plans = parallel(&jobs, |(f, config)| {
         let src = fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
-        let new = match &imports {
-            Some(imports) => shorten_paths(&src, imports), None => Ok(src.clone())
-        }.and_then(|src| config_for(f, &mut configs).and_then(|c| fastfmt(&src, &c.edition, width_for(f, width_flag), c.join_comments)))
-        .map_err(|e| format!("{}:{e}", f.display()))?;
-        if new != src { changes.push((f, new)); }
-    }
+        let input = match &imports { Some(imports) => shorten_paths(&src, imports), None => Ok(src.clone()) };
+        let new =
+            input.and_then(|input| fastfmt(&input, &config.edition, width_for(f, width), config.join_comments)).map_err(|e| format!("{}:{e}", f.display()))?;
+        Ok((new != src).then_some((f, new)))
+    });
+    let changes: Vec<_> = plans.into_iter().filter_map(Result::transpose).collect::<Result<_, String>>()?;
     // Plan every source edit before writing anything: a collision or parse error must not leave a partial refactor.
     let dirty_configs = guard_rustfmt(&files, check)?;
     if check && (!changes.is_empty() || !dirty_configs.is_empty()) {
