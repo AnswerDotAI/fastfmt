@@ -1,9 +1,10 @@
 //! fastfmt: rustfmt followed by syntax-aware small-body joining and continuation packing. Meaningful multiline bodies and protected text remain boundaries; accepted edits remove existing breaks until no further compaction is possible.
 use ignore::WalkBuilder;
 use pulldown_cmark::{Event, Options, Tag, TagEnd};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::io::Write;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -21,12 +22,17 @@ fn parse(src: &str) -> Tree {
     p.parse(src, None).unwrap()
 }
 
-/// Visit `root` and its descendants, entering a node's children only when `f` returns true.
+/// Visit `root` and its descendants in source order, entering a node's children only when `f` returns true.
 fn walk<'a>(root: Node<'a>, mut f: impl FnMut(Node<'a>) -> bool) {
-    let mut stack = vec![root];
     let mut cursor = root.walk();
-    while let Some(n) = stack.pop() { if f(n) { stack.extend(n.children(&mut cursor)); } }
+    loop {
+        if f(cursor.node()) && cursor.goto_first_child() { continue; }
+        while !cursor.goto_next_sibling() { if !cursor.goto_parent() { return; } }
+    }
 }
+
+/// Names `path` in an error.
+fn in_file<E: Display>(path: &Path) -> impl Fn(E) -> String + '_ { move |e| format!("{}: {e}", path.display()) }
 
 /// Replace each of the nonoverlapping `edits` ranges of `src`.
 fn apply(src: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
@@ -87,7 +93,6 @@ pub fn merge_imports(src: &str) -> String {
         if n.kind() == "use_declaration" { imports.push(n); return false; }
         true
     });
-    imports.sort_by_key(Node::start_byte);
     let mut edits = vec![];
     let mut i = 0;
     while i < imports.len() {
@@ -207,7 +212,7 @@ pub fn shorten_paths(src: &str, imports: &[Import]) -> Result<String, String> {
             if let Some(i) = imports.iter().position(|i| i.path == path) {
                 let name = imports[i].path.rsplit("::").next().unwrap();
                 edits.push((n.byte_range(), name.to_string()));
-                used[i] = Some(n);
+                used[i].get_or_insert(n);
                 return false;
             }
             true
@@ -239,8 +244,8 @@ pub fn shorten_paths(src: &str, imports: &[Import]) -> Result<String, String> {
     Ok(apply(src, edits))
 }
 
-struct Candidate { uses: usize, modules: usize, example: String, conflict: Option<String> }
-struct CandidateReport { path: String, uses: usize, modules: usize, max_file: usize, files: Vec<(PathBuf, Candidate)> }
+/// How often one file uses a path that could be imported, with the place of its first use and of anything that already binds the name.
+struct FileUses { file: PathBuf, uses: usize, modules: usize, example: String, conflict: Option<String> }
 
 /// Types import directly; qualified free-function calls suggest their parent module, never an associated method.
 fn candidate_path<'a>(node: Node, path: &'a str) -> Option<&'a str> {
@@ -260,13 +265,14 @@ fn candidate_path<'a>(node: Node, path: &'a str) -> Option<&'a str> {
     prefix.trim_start_matches("::").contains("::").then_some(prefix)
 }
 
-fn collect_candidates(src: &str, file: &Path, candidates: &mut HashMap<String, Candidate>) -> Result<(), String> {
+fn collect_candidates(file: &Path, candidates: &mut HashMap<String, Vec<FileUses>>) -> Result<(), String> {
+    let src = &fs::read_to_string(file).map_err(in_file(file))?;
     let tree = parse(src);
     let location = |node: Node| {
         let pos = node.start_position();
         format!("{}:{}:{}", file.display(), pos.row + 1, pos.column + 1)
     };
-    for module in path_modules(tree.root_node())? {
+    for module in path_modules(tree.root_node()).map_err(in_file(file))? {
         let bindings = module_bindings(module, src);
         let mut counts = HashMap::new();
         walk_paths(module, src, |node, path| {
@@ -279,57 +285,49 @@ fn collect_candidates(src: &str, file: &Path, candidates: &mut HashMap<String, C
         });
         for (path, (uses, node)) in counts {
             let conflict = import_conflict(&path, &bindings).map(location);
-            let candidate = candidates.entry(path).or_insert_with(|| Candidate { uses: 0, modules: 0, example: location(node), conflict: None });
-            candidate.uses += uses;
-            candidate.modules += 1;
-            if candidate.conflict.is_none() { candidate.conflict = conflict; }
+            let files = candidates.entry(path).or_default();
+            if files.last().is_none_or(|last| last.file != file) {
+                files.push(FileUses { file: file.into(), uses: 0, modules: 0, example: location(node), conflict: None });
+            }
+            let last = files.last_mut().unwrap();
+            last.uses += uses;
+            last.modules += 1;
+            last.conflict = last.conflict.take().or(conflict);
         }
     }
     Ok(())
 }
 
 fn print_candidates(files: &[PathBuf], json: bool) -> Result<(), String> {
-    let mut candidates: HashMap<String, Vec<(PathBuf, Candidate)>> = HashMap::new();
-    for file in files {
-        let src = fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
-        let mut local = HashMap::new();
-        collect_candidates(&src, file, &mut local).map_err(|e| format!("{}: {e}", file.display()))?;
-        for (path, c) in local { candidates.entry(path).or_default().push((file.clone(), c)); }
-    }
-    let mut rows: Vec<_> = candidates.into_iter().filter_map(|(path, files)| {
-        let max_file = files.iter().map(|(_, c)| c.uses).max().unwrap();
-        if max_file < 2 { return None; }
-        let uses = files.iter().map(|(_, c)| c.uses).sum();
-        let modules = files.iter().map(|(_, c)| c.modules).sum();
-        Some(CandidateReport { path, uses, modules, max_file, files })
-    }).collect();
-    rows.sort_by(|a, b| b.uses.cmp(&a.uses).then(a.path.cmp(&b.path)));
+    let mut candidates = HashMap::new();
+    for file in files { collect_candidates(file, &mut candidates)?; }
+    candidates.retain(|_, files| files.iter().any(|f| f.uses > 1));
     let mut names = HashMap::new();
-    for row in &rows { *names.entry(binding_name(&row.path)).or_insert(0) += 1; }
+    for path in candidates.keys() { *names.entry(binding_name(path)).or_insert(0) += 1; }
     let shared = |path: &str| names[binding_name(path)] > 1;
+    let uses = |files: &[FileUses]| files.iter().map(|f| f.uses).sum::<usize>();
+    let modules = |files: &[FileUses]| files.iter().map(|f| f.modules).sum::<usize>();
+    let max_file = |files: &[FileUses]| files.iter().map(|f| f.uses).max();
+    let mut rows: Vec<_> = candidates.iter().collect();
+    rows.sort_by_key(|(path, files)| (Reverse(uses(files)), *path));
     if json {
-        let output: Vec<_> = rows.iter().map(|row| {
-            let files: Vec<_> = row.files.iter().map(|(file, c)| {
-                serde_json::json!({
-                    "file": file, "uses": c.uses, "modules": c.modules, "example": c.example, "conflict": c.conflict
-                })
-            }).collect();
-            serde_json::json!({"path": row.path, "uses": row.uses, "modules": row.modules, "max_file": row.max_file,
-        "files": files, "shared_name": shared(&row.path)})
+        let output: Vec<_> = rows.iter().map(|(path, files)| {
+            let locations: Vec<_> = files.iter()
+                .map(|f| json!({"file": f.file, "uses": f.uses, "modules": f.modules, "example": f.example, "conflict": f.conflict})).collect();
+            json!({"path": path, "uses": uses(files), "modules": modules(files), "max_file": max_file(files), "files": locations, "shared_name": shared(path)})
         }).collect();
         println!("{}", serde_json::to_string_pretty(&output).unwrap());
         return Ok(());
     }
-    let width = rows.iter().map(|r| r.path.chars().count()).max().unwrap_or(4).max(4);
+    let width = rows.iter().map(|(path, _)| path.chars().count()).fold(4, usize::max);
     println!("uses  modules  max/file  {:width$}  files (uses)", "path");
-    for row in &rows {
-        let path = &row.path;
-        let locations: Vec<_> = row.files.iter().map(|(_, c)| {
-            let conflict = c.conflict.as_ref().map_or(String::new(), |at| format!(" [conflict: {at}]"));
-            format!("{} ({}){conflict}", c.example, c.uses)
+    for (path, files) in rows {
+        let locations: Vec<_> = files.iter().map(|f| {
+            let conflict = f.conflict.as_ref().map_or(String::new(), |at| format!(" [conflict: {at}]"));
+            format!("{} ({}){conflict}", f.example, f.uses)
         }).collect();
         let note = if shared(path) { " [shared short name]" } else { "" };
-        println!("{:>4}  {:>7}  {:>8}  {path:width$}  {}{note}", row.uses, row.modules, row.max_file, locations.join(", "));
+        println!("{:>4}  {:>7}  {:>8}  {path:width$}  {}{note}", uses(files), modules(files), max_file(files).unwrap(), locations.join(", "));
     }
     Ok(())
 }
@@ -403,6 +401,17 @@ fn multiline_body(node: Node, src: &str) -> bool {
     ) && src[node.byte_range()].contains('\n')
 }
 
+/// Whether `comma` ends its list, so that joining the lines can drop it. The comma of a one-element tuple stays.
+fn optional_comma(comma: Node) -> bool {
+    let Some(parent) = comma.parent() else { return false };
+    let next = match parent.kind() {
+        "match_arm" | "where_clause" => comma.next_sibling().or_else(|| parent.next_sibling()),
+        "arguments" | "parameters" | "use_list" | "field_declaration_list" | "field_initializer_list" | "enum_variant_list" => comma.next_sibling(),
+        "tuple_expression" if parent.named_child(1).is_some_and(is_tail_expression) => comma.next_sibling(), _ => None
+    };
+    next.is_some_and(|n| matches!(n.kind(), ")" | "]" | "}" | "block" | "declaration_list"))
+}
+
 /// One syntax scan supplies both small-body joining and continuation packing.
 struct Layout<'a> {
     node: Node<'a>, src: &'a str, prefix: &'a str, suffix: &'a str, tight: bool, islands: Vec<Node<'a>>, protected: Vec<Node<'a>>, commas: Vec<usize>,
@@ -415,34 +424,22 @@ impl<'a> Layout<'a> {
         let mut layout = Self { node, src, prefix: &src[line_start(src, start)..start], suffix: &src[end..line_end(src, end)],
             tight: matches!(node.kind(), "use_declaration" | "use_list"), islands: vec![], protected: vec![], commas: vec![], openings: vec![] };
         walk(node, |n| {
-            if n != node && multiline_body(n, src) && !layout.islands.iter().any(|b| b.byte_range().contains(&n.start_byte())) { layout.islands.push(n); }
+            if n != node && multiline_body(n, src) && layout.islands.last().is_none_or(|b| b.end_byte() <= n.start_byte()) { layout.islands.push(n); }
             if n.kind().contains("comment") { layout.protected.push(n); return false; }
             if n.child_count() == 0 && src[n.byte_range()].contains('\n') { layout.protected.push(n); }
             if matches!(n.kind(), "parameters" | "arguments") && src.as_bytes().get(n.start_byte() + 1) == Some(&b'\n') {
                 layout.openings.push(n.start_byte() + 1);
             }
-            if n.kind() == "," {
-                let parent = n.parent();
-                if parent.is_some_and(|p| {
-                    matches!(
-                        p.kind(), "arguments" | "parameters" | "use_list" | "match_arm" | "where_clause" | "field_declaration_list" | "field_initializer_list"
-                            | "enum_variant_list"
-                    ) || p.kind() == "tuple_expression" && p.named_child(1).is_some_and(is_tail_expression)
-                }) && n.next_sibling().or_else(|| parent.filter(|p| matches!(p.kind(), "match_arm" | "where_clause")).and_then(|p| p.next_sibling()))
-                    .is_some_and(|n| matches!(n.kind(), ")" | "]" | "}" | "block" | "declaration_list")) { layout.commas.push(n.start_byte()); }
-            }
+            if n.kind() == "," && optional_comma(n) { layout.commas.push(n.start_byte()); }
             true
         });
-        layout.islands.sort_by_key(Node::start_byte);
-        layout.commas.sort_by_key(|&p| Reverse(p));
-        layout.openings.sort_unstable();
         layout
     }
 
     /// Remove only optional syntax commas; opaque macro groups retain every token.
     fn text(&self, range: Range<usize>) -> String {
         let mut text = self.src[range.clone()].to_string();
-        for &pos in &self.commas { if range.contains(&pos) { text.remove(pos - range.start); } }
+        for &pos in self.commas.iter().rev() { if range.contains(&pos) { text.remove(pos - range.start); } }
         text
     }
 
@@ -450,23 +447,20 @@ impl<'a> Layout<'a> {
     fn pack(&self, range: Range<usize>, out: &mut String, width: usize, suffix: &str) {
         let commented_fields = self.node.kind() == "field_declaration_list" && !self.protected.is_empty();
         let text = if commented_fields { self.src[range.clone()].to_string() } else { self.text(range.clone()) } + suffix;
-        let opening = self.openings.iter().find(|&&p| range.contains(&p)).filter(|_| last_line(out).len() + self.flatten(&text).len() > width)
-            .map(|&p| self.src[range.start..p].matches('\n').count() + 1);
-        let field_row = commented_fields.then(|| self.node.start_position().row + self.src[self.node.start_byte()..range.start].matches('\n').count());
-        pack_lines(&text, out, width, self.tight, |i| {
-            opening == Some(i) || field_row.is_some_and(|first| {
-                let row = first + i;
-                self.protected.iter().any(|n| {
-                    let end = n.end_position();
-                    n.start_position().row <= row && row <= end.row + usize::from(end.column != 0)
-                })
-            })
-        });
+        let line = |pos: usize| self.src[range.start..pos].matches('\n').count();
+        let opening = self.openings.iter().find(|p| range.contains(p)).filter(|_| last_line(out).len() + self.flatten(&text).len() > width);
+        let mut kept: Vec<_> = opening.map(|&p| line(p) + 1).into_iter().collect();
+        if commented_fields {
+            for comment in self.protected.iter().filter(|n| range.contains(&n.start_byte())) {
+                kept.extend(line(comment.start_byte())..=line(comment.end_byte()) + usize::from(comment.end_position().column != 0));
+            }
+        }
+        pack_lines(&text, out, width, self.tight, &kept);
     }
 
     fn flatten(&self, text: &str) -> String {
         let mut out = String::new();
-        pack_lines(text, &mut out, usize::MAX, self.tight, |_| false);
+        pack_lines(text, &mut out, usize::MAX, self.tight, &[]);
         out
     }
 
@@ -475,14 +469,20 @@ impl<'a> Layout<'a> {
     fn fits(&self, text: &str, width: usize) -> bool { self.prefix.len() + text.len() + self.suffix.len() <= width }
 }
 
-/// Greedily erase existing continuation breaks, never introducing a breakpoint or splitting a token.
-fn pack_lines(text: &str, out: &mut String, width: usize, tight_braces: bool, keep_break: impl Fn(usize) -> bool) {
-    for (i, line) in text.lines().enumerate() {
+/// Greedily erase existing continuation breaks, never introducing a breakpoint or splitting a token. The lines numbered in `kept` stay on their own.
+fn pack_lines(text: &str, out: &mut String, width: usize, tight_braces: bool, kept: &[usize]) {
+    let lines: Vec<_> = text.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
         if i == 0 { out.push_str(line); continue; }
         let trimmed = line.trim_start();
+        // An attribute goes only where the line that it applies to can follow it.
+        let mut len = trimmed.len();
+        for pair in lines[i..].windows(2).take_while(|pair| pair[0].trim_start().starts_with("#[") && pair[0].ends_with(']')) {
+            len += 1 + pair[1].trim_start().len();
+        }
         let space = !trimmed.starts_with(['.', ',', ';', '?', ')', ']']) && !out.ends_with(['(', '['])
             && !(tight_braces && (out.ends_with('{') || trimmed.starts_with('}'))) || out.ends_with(',') && trimmed.starts_with("..");
-        if !keep_break(i) && last_line(out).len() + usize::from(space) + trimmed.len() <= width {
+        if !kept.contains(&i) && last_line(out).len() + usize::from(space) + len <= width {
             if space { out.push(' '); }
             out.push_str(trimmed);
         } else {
@@ -512,52 +512,40 @@ fn closure_fits(node: Node, src: &str, width: usize) -> bool {
 
 /// `node` with existing breaks removed around preserved multiline islands, or None when no break can go.
 fn compacted(node: Node, src: &str, width: usize) -> Option<String> {
-    if !src[node.byte_range()].contains('\n') { return None; }
+    let text = &src[node.byte_range()];
+    if !text.contains('\n') { return None; }
     let shape = shape(node)?;
     let layout = Layout::new(node, src);
-    let field_list = node.kind() == "field_declaration_list";
-    if layout.protected.iter()
-        .any(|p| !(field_list && p.kind().contains("comment")) && !layout.islands.iter().any(|b| b.byte_range().contains(&p.start_byte()))) { return None; }
-    if layout.protected.is_empty() && layout.islands.is_empty() && (shape == Shape::Body || node.kind() != "token_tree") {
-        let flat = layout.flat();
-        if shape == Shape::Body {
-            return (flat.len() <= width.min(COMPACT_WIDTH) && layout.fits(&flat, width) && closure_fits(node, src, width)).then_some(flat);
-        }
-        if layout.fits(&flat, width) { return Some(flat); }
-    }
-    if shape == Shape::Body || matches!(node.kind(), "match_block" | "enum_variant_list") && !layout.islands.is_empty() { return None; }
-    let mut out = layout.prefix.to_string();
-    let (mut start, mut end) = (node.start_byte(), node.end_byte());
-    if shape == Shape::List {
-        let first = src[node.byte_range()].find('\n').unwrap() + node.start_byte();
-        let last = src[node.byte_range()].rfind('\n').unwrap() + node.start_byte();
+    let in_island = |n: &Node| layout.islands.iter().any(|island| island.byte_range().contains(&n.start_byte()));
+    let field_comment = |n: &Node| node.kind() == "field_declaration_list" && n.kind().contains("comment");
+    if !layout.protected.iter().all(|n| field_comment(n) || in_island(n)) { return None; }
+    let flat = (layout.protected.is_empty() && layout.islands.is_empty()).then(|| layout.flat()).filter(|flat| layout.fits(flat, width));
+    if shape == Shape::Body { return flat.filter(|flat| flat.len() <= COMPACT_WIDTH && closure_fits(node, src, width)); }
+    if flat.is_some() && node.kind() != "token_tree" { return flat; }
+    if matches!(node.kind(), "match_block" | "enum_variant_list") && !layout.islands.is_empty() { return None; }
+    // A list keeps its first and last lines.
+    let (mut start, end, suffix) = if shape == Shape::List {
+        let (first, last) = (text.find('\n')?, text.rfind('\n')?);
         if first == last { return None; }
-        out.push_str(&src[start..first + 1]);
-        (start, end) = (first + 1, last);
-    }
-    for block in &layout.islands {
+        (node.start_byte() + first + 1, node.start_byte() + last, "")
+    } else { (node.start_byte(), node.end_byte(), layout.suffix) };
+    let mut out = layout.prefix.to_string() + &src[node.start_byte()..start];
+    for island in &layout.islands {
         // An island that crosses a list's first or last line can't stay intact.
-        if block.start_byte() < start || block.end_byte() > end { return None; }
-        layout.pack(start..block.start_byte() + 1, &mut out, width, "");
-        let old = indent_width(&src[line_start(src, block.end_byte() - 1)..block.end_byte() - 1]);
-        let new = if block.parent().is_some_and(|p| p.kind().ends_with("_item")) { old } else { indent_width(last_line(&out)) };
-        let body = &src[block.start_byte() + 1..block.end_byte() - 1];
-        if new == old { out.push_str(body); } else {
-            if layout.protected.iter().any(|p| block.byte_range().contains(&p.start_byte())) { return None; }
-            out.push_str(&body.replace(&format!("\n{}", " ".repeat(old)), &format!("\n{}", " ".repeat(new))));
-        }
-        start = block.end_byte() - 1;
+        if island.start_byte() < start || island.end_byte() > end { return None; }
+        layout.pack(start..island.start_byte() + 1, &mut out, width, "");
+        let close = island.end_byte() - 1;
+        let old = indent_width(&src[line_start(src, close)..close]);
+        let new = if island.parent().is_some_and(|p| p.kind().ends_with("_item")) { old } else { indent_width(last_line(&out)) };
+        if new != old && layout.protected.iter().any(|p| island.byte_range().contains(&p.start_byte())) { return None; }
+        out.push_str(&src[island.start_byte() + 1..close].replace(&format!("\n{}", " ".repeat(old)), &format!("\n{}", " ".repeat(new))));
+        start = close;
     }
-    if shape == Shape::List {
-        layout.pack(start..end, &mut out, width, "");
-        out.push_str(&src[end..node.end_byte()]);
-    } else {
-        layout.pack(start..end, &mut out, width, layout.suffix);
-        out.truncate(out.len() - layout.suffix.len());
-    }
-    let out = out[layout.prefix.len()..].to_string();
+    layout.pack(start..end, &mut out, width, suffix);
+    out.truncate(out.len() - suffix.len());
+    let out = out[layout.prefix.len()..].to_string() + &src[end..node.end_byte()];
     // Strict newline removal makes the fixpoint monotonic; indentation-only edits are declined.
-    (out.matches('\n').count() < src[node.byte_range()].matches('\n').count()).then_some(out)
+    (out.matches('\n').count() < text.matches('\n').count()).then_some(out)
 }
 
 /// Apply nonoverlapping top-down candidates; their children are reconsidered in later rounds.
@@ -623,31 +611,18 @@ fn join_attrs(src: &str, width: usize) -> String {
     walk(tree.root_node(), |n| {
         if matches!(n.kind(), "macro_definition" | "token_tree") { return false; }
         if !attr_decl(n) || !one_row(n) { return true; }
-        let mut attrs = vec![];
-        let mut prev = n.prev_named_sibling();
-        while let Some(p) = prev {
-            if p.kind() == "attribute_item" { attrs.push(p); }
-            else if p.kind().contains("comment") {
-                let mut scan = p.prev_named_sibling();
-                while let Some(s) = scan {
-                    if s.kind() == "attribute_item" { return false; }
-                    if !s.kind().contains("comment") { break; }
-                    scan = s.prev_named_sibling();
-                }
-                break;
-            } else { break; }
-            prev = p.prev_named_sibling();
-        }
-        if attrs.is_empty() { return false; }
-        attrs.reverse();
-        let first = attrs[0];
-        let prefix = &src[line_start(src, first.start_byte())..first.start_byte()];
-        if !prefix.trim().is_empty() || attrs.iter().any(|a| !one_row(*a)) { return false; }
-        let gaps: Vec<_> = attrs.iter().enumerate().map(|(i, a)| a.end_byte()..attrs.get(i + 1).copied().unwrap_or(n).start_byte()).collect();
-        if !gaps.iter().any(|g| src[g.clone()].contains('\n'))
-            || gaps.iter().any(|g| !src[g.clone()].trim().is_empty() || src[g.clone()].matches('\n').count() > 1) { return false; }
-        let len = prefix.len() + attrs.iter().map(|a| a.end_byte() - a.start_byte() + 1).sum::<usize>() + line_end(src, n.end_byte()) - n.start_byte();
-        if len <= width { edits.extend(gaps.into_iter().filter(|g| &src[g.clone()] != " ").map(|g| (g, " ".into()))); }
+        let is_attribute = |n: &Node| n.kind() == "attribute_item";
+        let above = iter::successors(n.prev_named_sibling(), Node::prev_named_sibling);
+        let mut parts: Vec<_> = above.take_while(|p| is_attribute(p) || p.kind().contains("comment")).collect();
+        while parts.pop_if(|p| !is_attribute(p)).is_some() {}
+        // Leave attributes that have a comment among them.
+        if parts.is_empty() || !parts.iter().all(|p| is_attribute(p) && one_row(*p)) { return false; }
+        let range = parts[parts.len() - 1].start_byte()..n.start_byte();
+        let indent = &src[line_start(src, range.start)..range.start];
+        let joined: String = parts.iter().rev().map(|p| format!("{} ", &src[p.byte_range()])).collect();
+        let blank_line = src[range.clone()].matches('\n').count() > parts.len();
+        let len = indent.len() + joined.len() + line_end(src, n.end_byte()) - n.start_byte();
+        if indent.trim().is_empty() && !blank_line && len <= width { edits.push((range, joined)); }
         false
     });
     apply(src, edits)
@@ -720,7 +695,6 @@ pub fn join_comment_lines(src: &str) -> String {
         comments.push(CommentLine { start, body, end, prefix: &src[start..prefix_end] });
         false
     });
-    comments.sort_by_key(|line| line.start);
     let mut edits = vec![];
     let mut start = 0;
     while start < comments.len() {
@@ -767,10 +741,9 @@ struct Config { edition: String, join_comments: bool }
 
 impl Default for Config { fn default() -> Self { Self { edition: "2021".into(), join_comments: false } } }
 
-fn join_comments_setting(metadata: &Value) -> Result<Option<bool>, String> {
-    match metadata.get("fastfmt").and_then(|settings| settings.get("join_comments")) {
-        None => Ok(None), Some(value) => value.as_bool().map(Some).ok_or("fastfmt.join_comments must be a boolean".into())
-    }
+fn join_comments_setting(metadata: &Value, default: bool) -> Result<bool, String> {
+    let setting = &metadata["fastfmt"]["join_comments"];
+    if setting.is_null() { Ok(default) } else { setting.as_bool().ok_or("fastfmt.join_comments must be a boolean".into()) }
 }
 
 /// The nearest directory at or above `path` that holds a `Cargo.toml`.
@@ -786,17 +759,14 @@ fn config_for(path: &Path, configs: &mut HashMap<PathBuf, Config>) -> Result<Con
         .map_err(|e| format!("failed to run cargo metadata: {e}"))?;
     if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).into_owned()); }
     let metadata: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid cargo metadata: {e}"))?;
-    let workspace_join_comments = join_comments_setting(&metadata["metadata"])?.unwrap_or(false);
-    let packages = metadata["packages"].as_array().ok_or("cargo metadata has no packages")?;
-    for package in packages {
-        let manifest = package["manifest_path"].as_str().ok_or("cargo package has no manifest_path")?;
-        let edition = package["edition"].as_str().ok_or("cargo package has no edition")?;
-        let join_comments = join_comments_setting(&package["metadata"])?.unwrap_or(workspace_join_comments);
-        let manifest = Path::new(manifest).canonicalize().map_err(|e| e.to_string())?;
-        configs.insert(manifest, Config { edition: edition.into(), join_comments });
+    let workspace = Config { join_comments: join_comments_setting(&metadata["metadata"], false)?, ..Config::default() };
+    for package in metadata["packages"].as_array().into_iter().flatten() {
+        let manifest = Path::new(package["manifest_path"].as_str().unwrap()).canonicalize().map_err(|e| e.to_string())?;
+        let join_comments = join_comments_setting(&package["metadata"], workspace.join_comments)?;
+        configs.insert(manifest, Config { edition: package["edition"].as_str().unwrap().into(), join_comments });
     }
     // A virtual workspace manifest owns no package: this is a standalone file.
-    Ok(configs.entry(manifest).or_insert(Config { join_comments: workspace_join_comments, ..Config::default() }).clone())
+    Ok(configs.entry(manifest).or_insert(workspace).clone())
 }
 
 /// `--width` beats the nearest rustfmt.toml's max_width, which beats the default.
@@ -842,12 +812,12 @@ fn guard_rustfmt(paths: &[PathBuf], check: bool) -> Result<Vec<PathBuf>, String>
     for path in configs {
         if ignored(&path)? { continue; }
         let old = match fs::read_to_string(&path) {
-            Ok(s) => s, Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), Err(e) => return Err(format!("{}: {e}", path.display()))
+            Ok(s) => s, Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), Err(e) => return Err(in_file(&path)(e))
         };
         let new = guarded_config(&old);
         if new == old { continue; }
         dirty.push(path.clone());
-        if !check { fs::write(&path, new).map_err(|e| format!("{}: {e}", path.display()))? }
+        if !check { fs::write(&path, new).map_err(in_file(&path))? }
     }
     Ok(dirty)
 }
@@ -932,7 +902,7 @@ pub fn run() -> Result<i32, String> {
     let mut configs = HashMap::new();
     let jobs = files.iter().map(|f| Ok((f, config_for(f, &mut configs).map_err(|e| format!("{}:{e}", f.display()))?))).collect::<Result<Vec<_>, String>>()?;
     let plans = parallel(&jobs, |(f, config)| {
-        let src = fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        let src = fs::read_to_string(f).map_err(in_file(f))?;
         let input = match &imports { Some(imports) => shorten_paths(&src, imports), None => Ok(src.clone()) };
         let new =
             input.and_then(|input| fastfmt(&input, &config.edition, width_for(f, width), config.join_comments)).map_err(|e| format!("{}:{e}", f.display()))?;
@@ -946,6 +916,6 @@ pub fn run() -> Result<i32, String> {
         for (f, _) in changes { println!("would reformat {}", f.display()) }
         return Ok(1);
     }
-    for (f, new) in changes { fs::write(f, new).map_err(|e| format!("{}: {e}", f.display()))?; }
+    for (f, new) in changes { fs::write(f, new).map_err(in_file(f))?; }
     Ok(0)
 }

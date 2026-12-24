@@ -365,6 +365,8 @@ fn f() {
 }
 "#;
     assert_eq!(stable(&want.replace("] ", "]\n"), 160), want);
+    let packed = "struct S {\n    a: usize, #[cfg(unix)] b: usize,\n    #[cfg(unix)] c: usize\n}\n";
+    assert_eq!(compact("struct S {\n    a: usize,\n    #[cfg(unix)]\n    b: usize,\n    #[cfg(unix)]\n    c: usize,\n}\n", 50), packed);
     let stacked = "#[cfg(feature = \"full\")]\n#[allow(unused)]\npub mod cells;\n";
     let joined = "#[cfg(feature = \"full\")] #[allow(unused)] pub mod cells;\n";
     assert_eq!(stable(stacked, joined.len() - 1), joined);
