@@ -345,14 +345,15 @@ fn one_row(node: Node) -> bool { node.start_position().row == node.end_position(
 
 fn terminated(statement: Node) -> bool { statement.child(statement.child_count() - 1).is_some_and(|n| n.kind() == ";") }
 
-/// Whether a final block child is an expression rather than a terminated statement or item.
-fn is_tail_expression(mut node: Node) -> bool {
-    if node.kind() == "expression_statement" {
-        if terminated(node) { return false; }
-        node = node.named_child(0).unwrap();
-    }
+/// Whether `node` is an expression or literal syntax node.
+fn is_expression(node: Node) -> bool {
     let language = node.language();
     ["_expression", "_literal"].iter().any(|kind| language.subtypes_for_supertype(language.id_for_node_kind(kind, true)).contains(&node.kind_id()))
+}
+
+/// Whether a final block child is an expression rather than a terminated statement or item.
+fn is_tail_expression(node: Node) -> bool {
+    if node.kind() == "expression_statement" { !terminated(node) && node.named_child(0).is_some_and(is_expression) } else { is_expression(node) }
 }
 
 /// Whether a final block child is `break`, `continue` or `return` as a terminated statement.
@@ -378,7 +379,7 @@ fn shape(node: Node) -> Option<Shape> {
         "token_tree" => (node.child(0).is_some_and(|n| n.kind() != "{") && node.children(&mut node.walk()).any(|n| n.kind() == ",")).then_some(Shape::List),
         "field_declaration_list" | "use_list" | "array_expression" | "enum_variant_list" | "match_block" => Some(Shape::List),
         "function_item" | "function_signature_item" | "impl_item" | "struct_item" | "use_declaration" | "parameters" | "arguments" => Some(Shape::Run),
-        _ => is_tail_expression(node).then_some(Shape::Run)
+        _ => is_expression(node).then_some(Shape::Run)
     }
 }
 
@@ -407,7 +408,7 @@ fn optional_comma(comma: Node) -> bool {
     let next = match parent.kind() {
         "match_arm" | "where_clause" => comma.next_sibling().or_else(|| parent.next_sibling()),
         "arguments" | "parameters" | "use_list" | "field_declaration_list" | "field_initializer_list" | "enum_variant_list" => comma.next_sibling(),
-        "tuple_expression" if parent.named_child(1).is_some_and(is_tail_expression) => comma.next_sibling(), _ => None
+        "tuple_expression" if parent.named_child(1).is_some_and(is_expression) => comma.next_sibling(), _ => None
     };
     next.is_some_and(|n| matches!(n.kind(), ")" | "]" | "}" | "block" | "declaration_list"))
 }
