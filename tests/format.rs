@@ -179,6 +179,8 @@ fn compacts_call_scaffolding() {
     assert_eq!(compact(src, 160), src); // moving the callback left must not reindent its literal
     let src = "fn f() {\n    let pair = (name, json!({\n        \"data\": event.get(\"data\").cloned().unwrap_or_else(|| json!({})),\n        \"metadata\": event.get(\"metadata\").cloned().unwrap_or_else(|| json!({})),\n    }));\n    consume(pair);\n}\n";
     assert_eq!(stable(src, 100), src);
+    let src = "fn f() {\n    g(\n{\n    a();\n\n    b();\n},\n    );\n}\n";
+    assert_eq!(compact(src, 160), "fn f() {\n    g({\n        a();\n\n        b();\n    });\n}\n");
 }
 
 #[test]

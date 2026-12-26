@@ -3,7 +3,7 @@ use ignore::WalkBuilder;
 use pulldown_cmark::{Event, Options, Tag, TagEnd};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::io::Write;
 use std::ops::Range;
@@ -511,6 +511,19 @@ fn closure_fits(node: Node, src: &str, width: usize) -> bool {
     context.protected.is_empty() && context.fits(&context.flat(), width.min(COMPACT_WIDTH))
 }
 
+fn reindent(body: &str, old: usize, new: usize, out: &mut String) {
+    if new == old { out.push_str(body); return; }
+    let (from, to) = (" ".repeat(old), " ".repeat(new));
+    let mut parts = body.split_inclusive('\n');
+    out.push_str(parts.next().unwrap_or(""));
+    for line in parts {
+        let Some(rest) = line.strip_prefix(&from) else { out.push_str(line); continue; };
+        if !matches!(rest, "\n" | "\r\n") { out.push_str(&to); }
+        out.push_str(rest);
+    }
+    if body.ends_with('\n') { out.push_str(&to); }
+}
+
 /// `node` with existing breaks removed around preserved multiline islands, or None when no break can go.
 fn compacted(node: Node, src: &str, width: usize) -> Option<String> {
     let text = &src[node.byte_range()];
@@ -539,7 +552,7 @@ fn compacted(node: Node, src: &str, width: usize) -> Option<String> {
         let old = indent_width(&src[line_start(src, close)..close]);
         let new = if island.parent().is_some_and(|p| p.kind().ends_with("_item")) { old } else { indent_width(last_line(&out)) };
         if new != old && layout.protected.iter().any(|p| island.byte_range().contains(&p.start_byte())) { return None; }
-        out.push_str(&src[island.start_byte() + 1..close].replace(&format!("\n{}", " ".repeat(old)), &format!("\n{}", " ".repeat(new))));
+        reindent(&src[island.start_byte() + 1..close], old, new, &mut out);
         start = close;
     }
     layout.pack(start..end, &mut out, width, suffix);
@@ -727,15 +740,13 @@ pub fn fastfmt(src: &str, edition: &str, width: usize, join_comments: bool) -> R
     }
 }
 
-/// The value at `key` in the nearest config file at or above `path`.
-fn toml_lookup(path: &Path, file: &str, key: &str) -> Option<String> {
-    for dir in path.canonicalize().unwrap_or_else(|_| path.to_path_buf()).ancestors() {
-        if let Ok(t) = fs::read_to_string(dir.join(file)) {
-            return t.lines().find(|l| l.trim_start().starts_with(key)).and_then(|l| l.split('=').nth(1)).map(|v| v.trim().trim_matches('"').to_string());
-        }
-    }
-    None
+fn toml_entry(line: &str, key: &str) -> Option<(usize, usize)> {
+    let eq = line.find('=').filter(|&eq| line[..eq].trim() == key)?;
+    let end = line[eq + 1..].find('#').map_or(line.len(), |i| eq + 1 + i);
+    Some((eq + 1, end))
 }
+
+fn toml_value<'a>(src: &'a str, key: &str) -> Option<&'a str> { src.lines().find_map(|line| toml_entry(line, key).map(|(s, e)| line[s..e].trim())) }
 
 #[derive(Clone)]
 struct Config { edition: String, join_comments: bool }
@@ -751,9 +762,8 @@ fn join_comments_setting(metadata: &Value, default: bool) -> Result<bool, String
 fn package_dir(path: &Path) -> Option<&Path> { path.ancestors().find(|p| p.join("Cargo.toml").is_file()) }
 
 /// Let Cargo resolve editions and metadata, caching every package in its response.
-fn config_for(path: &Path, configs: &mut HashMap<PathBuf, Config>) -> Result<Config, String> {
-    let path = path.canonicalize().map_err(|e| e.to_string())?;
-    let Some(dir) = package_dir(&path) else { return Ok(Config::default()) };
+fn config_for(canon: &Path, configs: &mut HashMap<PathBuf, Config>) -> Result<Config, String> {
+    let Some(dir) = package_dir(canon) else { return Ok(Config::default()) };
     let manifest = dir.join("Cargo.toml");
     if let Some(config) = configs.get(&manifest) { return Ok(config.clone()); }
     let out = Command::new("cargo").args(["metadata", "--no-deps", "--offline", "--format-version", "1", "--manifest-path"]).arg(&manifest).output()
@@ -770,20 +780,14 @@ fn config_for(path: &Path, configs: &mut HashMap<PathBuf, Config>) -> Result<Con
     Ok(configs.entry(manifest).or_insert(workspace).clone())
 }
 
-/// `--width` beats the nearest rustfmt.toml's max_width, which beats the default.
-fn width_for(path: &Path, flag: Option<usize>) -> usize {
-    flag.or_else(|| toml_lookup(path, "rustfmt.toml", "max_width").and_then(|w| w.parse().ok())).unwrap_or(DEFAULT_WIDTH)
-}
-
 pub fn guarded_config(src: &str) -> String {
     let mut offset = 0;
     for part in src.split_inclusive('\n') {
         let line = part.trim_end_matches(['\r', '\n']);
-        if let Some(eq) = line.find('=').filter(|&eq| line[..eq].trim() == "disable_all_formatting") {
-            let value_end = line[eq + 1..].find('#').map_or(line.len(), |i| eq + 1 + i);
-            let replacement = if value_end < line.len() { " true " } else { " true" };
+        if let Some((start, end)) = toml_entry(line, "disable_all_formatting") {
+            let replacement = if end < line.len() { " true " } else { " true" };
             let mut out = src.to_string();
-            out.replace_range(offset + eq + 1..offset + value_end, replacement);
+            out.replace_range(offset + start..offset + end, replacement);
             return out;
         }
         offset += part.len();
@@ -794,19 +798,17 @@ pub fn guarded_config(src: &str) -> String {
     out
 }
 
-/// The `rustfmt.toml` that rustfmt reads for `file`'s package, searching up to the repository root, or a new one in the package directory.
-fn config_path(file: &Path) -> PathBuf {
-    let dir = file.parent().unwrap();
-    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
-    let package = package_dir(&dir).unwrap_or(&dir);
+/// The `rustfmt.toml` that rustfmt reads for `canon`'s package, searching up to the repository root, or a new one in the package directory.
+fn config_path(canon: &Path) -> PathBuf {
+    let dir = canon.parent().unwrap();
+    let package = package_dir(dir).unwrap_or(dir);
     let repo = package.ancestors().find(|p| p.join(".git").exists()).unwrap_or(package);
     let mut configs = package.ancestors().take_while(|p| p.starts_with(repo)).map(|p| p.join("rustfmt.toml"));
     configs.find(|p| p.is_file()).unwrap_or_else(|| package.join("rustfmt.toml"))
 }
 
 /// Ensure ordinary rustfmt is disabled for each target project. Returns paths which needed an update; in check mode they are reported but left untouched.
-fn guard_rustfmt(paths: &[PathBuf], check: bool) -> Result<Vec<PathBuf>, String> {
-    let mut configs: Vec<_> = paths.iter().map(|p| config_path(p)).collect();
+fn guard_rustfmt(mut configs: Vec<PathBuf>, check: bool) -> Result<Vec<PathBuf>, String> {
     configs.sort();
     configs.dedup();
     let mut dirty = vec![];
@@ -875,11 +877,6 @@ pub fn run() -> Result<i32, String> {
     let mut args = env::args().skip(1).peekable();
     args.next_if_eq("fastfmt"); // invoked as `cargo fastfmt`
     let mode = args.next_if(|a| matches!(a.as_str(), "shorten" | "candidates")).unwrap_or_default();
-    let imports = if mode == "shorten" {
-        let file = args.next_if(|a| !a.starts_with('-')).ok_or(USAGE)?;
-        let src = fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?;
-        Some(import_paths(&src).map_err(|e| format!("{file}:{e}"))?)
-    } else { None };
     let (mut check, mut json, mut width) = (false, false, None);
     let mut paths: Vec<PathBuf> = vec![];
     while let Some(a) = args.next() {
@@ -894,24 +891,38 @@ pub fn run() -> Result<i32, String> {
             _ => paths.push(a.into()),
         }
     }
+    let imports = if mode == "shorten" {
+        if paths.is_empty() { return Err(USAGE.into()); }
+        let file = paths.remove(0);
+        let src = fs::read_to_string(&file).map_err(in_file(&file))?;
+        Some(import_paths(&src).map_err(|e| format!("{}:{e}", file.display()))?)
+    } else { None };
     if paths.is_empty() { paths.push(".".into()) }
-    let mut files = vec![];
-    for path in &paths { rs_files(path, &mut files)?; }
-    files.sort();
-    files.dedup();
-    if mode == "candidates" { print_candidates(&files, json)?; return Ok(0); }
-    let mut configs = HashMap::new();
-    let jobs = files.iter().map(|f| Ok((f, config_for(f, &mut configs).map_err(|e| format!("{}:{e}", f.display()))?))).collect::<Result<Vec<_>, String>>()?;
-    let plans = parallel(&jobs, |(f, config)| {
+    let mut raw = vec![];
+    for path in &paths { rs_files(path, &mut raw)?; }
+    raw.sort();
+    let (mut seen, mut files) = (HashSet::new(), vec![]);
+    for f in raw { let canon = f.canonicalize().map_err(in_file(&f))?; if seen.insert(canon.clone()) { files.push((f, canon)); } }
+    if mode == "candidates" { print_candidates(&files.into_iter().map(|(f, _)| f).collect::<Vec<_>>(), json)?; return Ok(0); }
+    let (mut configs, mut widths) = (HashMap::new(), HashMap::new());
+    let jobs = files.iter().map(|(f, canon)| {
+        let config = config_for(canon, &mut configs).map_err(|e| format!("{}:{e}", f.display()))?;
+        let cfg_path = config_path(canon);
+        let w = width.unwrap_or_else(|| {
+            *widths.entry(cfg_path.clone())
+                .or_insert_with(|| fs::read_to_string(&cfg_path).ok().and_then(|s| toml_value(&s, "max_width")?.parse().ok()).unwrap_or(DEFAULT_WIDTH))
+        });
+        Ok((f, config, w, cfg_path))
+    }).collect::<Result<Vec<_>, String>>()?;
+    let plans = parallel(&jobs, |(f, config, w, _)| {
         let src = fs::read_to_string(f).map_err(in_file(f))?;
         let input = match &imports { Some(imports) => shorten_paths(&src, imports), None => Ok(src.clone()) };
-        let new =
-            input.and_then(|input| fastfmt(&input, &config.edition, width_for(f, width), config.join_comments)).map_err(|e| format!("{}:{e}", f.display()))?;
+        let new = input.and_then(|input| fastfmt(&input, &config.edition, *w, config.join_comments)).map_err(|e| format!("{}:{e}", f.display()))?;
         Ok((new != src).then_some((f, new)))
     });
     let changes: Vec<_> = plans.into_iter().filter_map(Result::transpose).collect::<Result<_, String>>()?;
     // Plan every source edit before writing anything: a collision or parse error must not leave a partial refactor.
-    let dirty_configs = guard_rustfmt(&files, check)?;
+    let dirty_configs = guard_rustfmt(jobs.iter().map(|(_, _, _, p)| p.clone()).collect(), check)?;
     if check && (!changes.is_empty() || !dirty_configs.is_empty()) {
         for f in dirty_configs { println!("would update {}", f.display()) }
         for (f, _) in changes { println!("would reformat {}", f.display()) }
