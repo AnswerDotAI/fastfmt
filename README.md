@@ -20,7 +20,7 @@ cargo fastfmt src lib.rs # format specific files or directories
 
 rustfmt must also be on `PATH`. Install it with `rustup component add rustfmt`.
 
-Traversal respects `.gitignore`, `.git/info/exclude`, global Git ignores, and `.ignore` files, including for explicitly supplied paths. Hidden entries and `target/` directories are skipped. Ignored files, including `rustfmt.toml`, are never written.
+Directory traversal respects `.gitignore`, `.git/info/exclude`, global Git ignores, `.ignore`, and `.rgignore` files, and skips hidden entries, symlinks, and `target/` directories. Explicitly supplied file and directory targets (including directory symlinks) are formatted as passed, while explicit file or dangling symlinks are skipped; ignored `rustfmt.toml` guards are never written.
 
 `--width N` sets the hard line cap, defaulting to 160. Signatures, imports, lists and expression continuations pack up to that cap. Each joined body must also fit a budget of `min(120, N)` by itself, not counting the signature or condition before it. A closure body joins only when its enclosing call or chain also fits that budget.
 
