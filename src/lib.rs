@@ -1,16 +1,13 @@
 //! fastfmt: rustfmt followed by syntax-aware small-body joining and continuation packing. Meaningful multiline bodies and protected text remain boundaries; accepted edits remove existing breaks until no further compaction is possible.
-use ignore::WalkBuilder;
 use pulldown_cmark::{Event, Options, Tag, TagEnd};
-use serde_json::{json, Value};
 use std::cmp::Reverse;
-use std::collections::{HashMap, HashSet};
-use std::fmt::Display;
+use std::collections::HashMap;
+use std::fmt::{self, Display};
 use std::io::Write;
+use std::iter;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{env, fs, iter, thread};
 use tree_sitter::{Node, Parser, Tree};
 
 const DEFAULT_WIDTH: usize = 160; // when neither --width nor a rustfmt.toml max_width applies
@@ -30,9 +27,6 @@ fn walk<'a>(root: Node<'a>, mut f: impl FnMut(Node<'a>) -> bool) {
         while !cursor.goto_next_sibling() { if !cursor.goto_parent() { return; } }
     }
 }
-
-/// Names `path` in an error.
-fn in_file<E: Display>(path: &Path) -> impl Fn(E) -> String + '_ { move |e| format!("{}: {e}", path.display()) }
 
 /// Replace each of the nonoverlapping `edits` ranges of `src`.
 fn apply(src: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
@@ -223,12 +217,10 @@ pub fn shorten_paths(src: &str, imports: &[Import]) -> Result<String, String> {
         for (import, node) in imports.iter().zip(used) {
             let Some(node) = node else { continue };
             if let Some(previous) = requested.insert(&import.name, &import.path) {
-                let pos = node.start_position();
-                return Err(format!("{}:{}: {} and {previous} both bind `{}` in this module", pos.row + 1, pos.column + 1, import.path, import.name));
+                return Err(format!("{}: {} and {previous} both bind `{}` in this module", Location::of(node), import.path, import.name));
             }
             if let Some(node) = import_conflict(&import.path, &bindings) {
-                let pos = node.start_position();
-                return Err(format!("{}:{}: `{}` conflicts with requested import `{}`", pos.row + 1, pos.column + 1, import.name, import.path));
+                return Err(format!("{}: `{}` conflicts with requested import `{}`", Location::of(node), import.name, import.path));
             }
             let existing = bindings.iter().any(|(name, path, _)| name == &import.name && path == &import.path);
             if !existing { added.push_str(&format!("use {};\n", import.path)); }
@@ -244,8 +236,21 @@ pub fn shorten_paths(src: &str, imports: &[Import]) -> Result<String, String> {
     Ok(apply(src, edits))
 }
 
+/// One-based line and column in a Rust source file.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Location { pub line: usize, pub col: usize }
+
+impl Location { fn of(node: Node) -> Self { let p = node.start_position(); Self { line: p.row + 1, col: p.column + 1 } } }
+
+impl Display for Location { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}:{}", self.line, self.col) } }
+
 /// How often one file uses a path that could be imported, with the place of its first use and of anything that already binds the name.
-struct FileUses { file: PathBuf, uses: usize, modules: usize, example: String, conflict: Option<String> }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileUses { pub file: PathBuf, pub uses: usize, pub modules: usize, pub example: Location, pub conflict: Option<Location> }
+
+/// A repeated qualified path across scanned files, with per-file usage counts and conflict locations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate { pub path: String, pub uses: usize, pub modules: usize, pub max_file: usize, pub shared_name: bool, pub files: Vec<FileUses> }
 
 /// Types import directly; qualified free-function calls suggest their parent module, never an associated method.
 fn candidate_path<'a>(node: Node, path: &'a str) -> Option<&'a str> {
@@ -265,71 +270,42 @@ fn candidate_path<'a>(node: Node, path: &'a str) -> Option<&'a str> {
     prefix.trim_start_matches("::").contains("::").then_some(prefix)
 }
 
-fn collect_candidates(file: &Path, candidates: &mut HashMap<String, Vec<FileUses>>) -> Result<(), String> {
-    let src = &fs::read_to_string(file).map_err(in_file(file))?;
+fn file_candidates(file: &Path, src: &str) -> Result<HashMap<String, FileUses>, String> {
     let tree = parse(src);
-    let location = |node: Node| {
-        let pos = node.start_position();
-        format!("{}:{}:{}", file.display(), pos.row + 1, pos.column + 1)
-    };
-    for module in path_modules(tree.root_node()).map_err(in_file(file))? {
+    let mut found: HashMap<String, FileUses> = HashMap::new();
+    for module in path_modules(tree.root_node()).map_err(|e| format!("{}: {e}", file.display()))? {
         let bindings = module_bindings(module, src);
         let mut counts = HashMap::new();
         walk_paths(module, src, |node, path| {
-            if let Some(path) = candidate_path(node, &path) {
-                let count = counts.entry(path.to_string()).or_insert((0, node));
-                count.0 += 1;
-                return false;
-            }
+            if let Some(path) = candidate_path(node, &path) { counts.entry(path.to_string()).or_insert((0, node)).0 += 1; return false; }
             true
         });
         for (path, (uses, node)) in counts {
-            let conflict = import_conflict(&path, &bindings).map(location);
-            let files = candidates.entry(path).or_default();
-            if files.last().is_none_or(|last| last.file != file) {
-                files.push(FileUses { file: file.into(), uses: 0, modules: 0, example: location(node), conflict: None });
-            }
-            let last = files.last_mut().unwrap();
-            last.uses += uses;
-            last.modules += 1;
-            last.conflict = last.conflict.take().or(conflict);
+            let conflict = import_conflict(&path, &bindings).map(Location::of);
+            found.entry(path).and_modify(|f| {
+                f.uses += uses;
+                f.modules += 1;
+                f.conflict = f.conflict.or(conflict);
+            }).or_insert_with(|| FileUses { file: file.into(), uses, modules: 1, example: Location::of(node), conflict });
         }
     }
-    Ok(())
+    Ok(found)
 }
 
-fn print_candidates(files: &[PathBuf], json: bool) -> Result<(), String> {
-    let mut candidates = HashMap::new();
-    for file in files { collect_candidates(file, &mut candidates)?; }
-    candidates.retain(|_, files| files.iter().any(|f| f.uses > 1));
+/// Find qualified paths used at least twice in at least one file, sorted by decreasing total uses then path.
+pub fn candidates<P: AsRef<Path>, S: AsRef<str>>(files: impl IntoIterator<Item = (P, S)>) -> Result<Vec<Candidate>, String> {
+    let mut by_path: HashMap<String, Vec<FileUses>> = HashMap::new();
+    for (file, src) in files { for (path, uses) in file_candidates(file.as_ref(), src.as_ref())? { by_path.entry(path).or_default().push(uses); } }
+    by_path.retain(|_, files| files.iter().any(|f| f.uses > 1));
     let mut names = HashMap::new();
-    for path in candidates.keys() { *names.entry(binding_name(path)).or_insert(0) += 1; }
-    let shared = |path: &str| names[binding_name(path)] > 1;
-    let uses = |files: &[FileUses]| files.iter().map(|f| f.uses).sum::<usize>();
-    let modules = |files: &[FileUses]| files.iter().map(|f| f.modules).sum::<usize>();
-    let max_file = |files: &[FileUses]| files.iter().map(|f| f.uses).max();
-    let mut rows: Vec<_> = candidates.iter().collect();
-    rows.sort_by_key(|(path, files)| (Reverse(uses(files)), *path));
-    if json {
-        let output: Vec<_> = rows.iter().map(|(path, files)| {
-            let locations: Vec<_> = files.iter()
-                .map(|f| json!({"file": f.file, "uses": f.uses, "modules": f.modules, "example": f.example, "conflict": f.conflict})).collect();
-            json!({"path": path, "uses": uses(files), "modules": modules(files), "max_file": max_file(files), "files": locations, "shared_name": shared(path)})
-        }).collect();
-        println!("{}", serde_json::to_string_pretty(&output).unwrap());
-        return Ok(());
-    }
-    let width = rows.iter().map(|(path, _)| path.chars().count()).fold(4, usize::max);
-    println!("uses  modules  max/file  {:width$}  files (uses)", "path");
-    for (path, files) in rows {
-        let locations: Vec<_> = files.iter().map(|f| {
-            let conflict = f.conflict.as_ref().map_or(String::new(), |at| format!(" [conflict: {at}]"));
-            format!("{} ({}){conflict}", f.example, f.uses)
-        }).collect();
-        let note = if shared(path) { " [shared short name]" } else { "" };
-        println!("{:>4}  {:>7}  {:>8}  {path:width$}  {}{note}", uses(files), modules(files), max_file(files).unwrap(), locations.join(", "));
-    }
-    Ok(())
+    for path in by_path.keys() { *names.entry(binding_name(path).to_string()).or_insert(0usize) += 1; }
+    let mut rows: Vec<_> = by_path.into_iter().map(|(path, files)| {
+        let (uses, modules, max_file) = files.iter().fold((0, 0, 0), |(u, m, hi), f| (u + f.uses, m + f.modules, hi.max(f.uses)));
+        let shared_name = names[binding_name(&path)] > 1;
+        Candidate { path, uses, modules, max_file, shared_name, files }
+    }).collect();
+    rows.sort_by(|a, b| b.uses.cmp(&a.uses).then_with(|| a.path.cmp(&b.path)));
+    Ok(rows)
 }
 
 fn line_start(src: &str, pos: usize) -> usize { src[..pos].rfind('\n').map_or(0, |p| p + 1) }
@@ -746,38 +722,8 @@ fn toml_entry(line: &str, key: &str) -> Option<(usize, usize)> {
     Some((eq + 1, end))
 }
 
-fn toml_value<'a>(src: &'a str, key: &str) -> Option<&'a str> { src.lines().find_map(|line| toml_entry(line, key).map(|(s, e)| line[s..e].trim())) }
-
-#[derive(Clone)]
-struct Config { edition: String, join_comments: bool }
-
-impl Default for Config { fn default() -> Self { Self { edition: "2021".into(), join_comments: false } } }
-
-fn join_comments_setting(metadata: &Value, default: bool) -> Result<bool, String> {
-    let setting = &metadata["fastfmt"]["join_comments"];
-    if setting.is_null() { Ok(default) } else { setting.as_bool().ok_or("fastfmt.join_comments must be a boolean".into()) }
-}
-
-/// The nearest directory at or above `path` that holds a `Cargo.toml`.
-fn package_dir(path: &Path) -> Option<&Path> { path.ancestors().find(|p| p.join("Cargo.toml").is_file()) }
-
-/// Let Cargo resolve editions and metadata, caching every package in its response.
-fn config_for(canon: &Path, configs: &mut HashMap<PathBuf, Config>) -> Result<Config, String> {
-    let Some(dir) = package_dir(canon) else { return Ok(Config::default()) };
-    let manifest = dir.join("Cargo.toml");
-    if let Some(config) = configs.get(&manifest) { return Ok(config.clone()); }
-    let out = Command::new("cargo").args(["metadata", "--no-deps", "--offline", "--format-version", "1", "--manifest-path"]).arg(&manifest).output()
-        .map_err(|e| format!("failed to run cargo metadata: {e}"))?;
-    if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).into_owned()); }
-    let metadata: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid cargo metadata: {e}"))?;
-    let workspace = Config { join_comments: join_comments_setting(&metadata["metadata"], false)?, ..Config::default() };
-    for package in metadata["packages"].as_array().into_iter().flatten() {
-        let manifest = Path::new(package["manifest_path"].as_str().unwrap()).canonicalize().map_err(|e| e.to_string())?;
-        let join_comments = join_comments_setting(&package["metadata"], workspace.join_comments)?;
-        configs.insert(manifest, Config { edition: package["edition"].as_str().unwrap().into(), join_comments });
-    }
-    // A virtual workspace manifest owns no package: this is a standalone file.
-    Ok(configs.entry(manifest).or_insert(workspace).clone())
+pub fn rustfmt_max_width(src: &str) -> usize {
+    src.lines().find_map(|line| toml_entry(line, "max_width").map(|(s, e)| line[s..e].trim())).and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_WIDTH)
 }
 
 pub fn guarded_config(src: &str) -> String {
@@ -796,138 +742,4 @@ pub fn guarded_config(src: &str) -> String {
     if !out.is_empty() && !out.ends_with('\n') { out.push('\n') }
     out.push_str("disable_all_formatting = true\n");
     out
-}
-
-/// The `rustfmt.toml` that rustfmt reads for `canon`'s package, searching up to the repository root, or a new one in the package directory.
-fn config_path(canon: &Path) -> PathBuf {
-    let dir = canon.parent().unwrap();
-    let package = package_dir(dir).unwrap_or(dir);
-    let repo = package.ancestors().find(|p| p.join(".git").exists()).unwrap_or(package);
-    let mut configs = package.ancestors().take_while(|p| p.starts_with(repo)).map(|p| p.join("rustfmt.toml"));
-    configs.find(|p| p.is_file()).unwrap_or_else(|| package.join("rustfmt.toml"))
-}
-
-/// Ensure ordinary rustfmt is disabled for each target project. Returns paths which needed an update; in check mode they are reported but left untouched.
-fn guard_rustfmt(mut configs: Vec<PathBuf>, check: bool) -> Result<Vec<PathBuf>, String> {
-    configs.sort();
-    configs.dedup();
-    let mut dirty = vec![];
-    for path in configs {
-        if ignored(&path)? { continue; }
-        let old = match fs::read_to_string(&path) {
-            Ok(s) => s, Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), Err(e) => return Err(in_file(&path)(e))
-        };
-        let new = guarded_config(&old);
-        if new == old { continue; }
-        dirty.push(path.clone());
-        if !check { fs::write(&path, new).map_err(in_file(&path))? }
-    }
-    Ok(dirty)
-}
-
-fn ignore_root(path: &Path) -> &Path { path.ancestors().find(|p| p.join(".git").exists()).unwrap_or_else(|| path.ancestors().last().unwrap()) }
-
-/// Walk roots bypass ignore rules, so check explicit targets and prospective configs separately.
-fn ignored(path: &Path) -> Result<bool, String> {
-    let cwd = env::current_dir().map_err(|e| e.to_string())?;
-    let mut matcher = WalkBuilder::new(ignore_root(&cwd)).build_matchers().remove(0);
-    let relative = if let Some(relative) = matcher.normalize(path) { relative } else {
-        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-        matcher = WalkBuilder::new(ignore_root(&path)).build_matchers().remove(0);
-        matcher.normalize(&path).ok_or_else(|| format!("invalid path: {}", path.display()))?
-    };
-    if relative.components().any(|part| part.as_os_str() == "target") { return Ok(true); }
-    let (matched, error) = matcher.matched_with_errors(relative, path.is_dir());
-    if let Some(error) = error { return Err(error.to_string()); }
-    Ok(matched.is_ignore())
-}
-
-fn rs_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    if ignored(path)? { return Ok(()); }
-    for entry in WalkBuilder::new(path).filter_entry(|entry| entry.file_name() != "target").build() {
-        let entry = entry.map_err(|e| e.to_string())?;
-        if entry.file_type().is_some_and(|kind| kind.is_file()) && entry.path().extension().is_some_and(|e| e == "rs") { out.push(entry.into_path()); }
-    }
-    Ok(())
-}
-
-const USAGE: &str = "usage: cargo fastfmt [--check] [--width N] [PATH ...]
-       cargo fastfmt shorten IMPORTS_FILE [--check] [--width N] [PATH ...]
-       cargo fastfmt candidates [--json] [PATH ...]";
-
-/// Apply `f` to each item on all cores, since most of the time goes to one rustfmt process per file. Results keep their order.
-fn parallel<'a, T: Sync, R: Send>(items: &'a [T], f: impl Fn(&'a T) -> R + Sync) -> Vec<R> {
-    let next = AtomicUsize::new(0);
-    let threads = thread::available_parallelism().map_or(1, usize::from).min(items.len());
-    let work = || {
-        iter::from_fn(|| {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            items.get(i).map(|item| (i, f(item)))
-        }).collect::<Vec<_>>()
-    };
-    let mut out: Vec<_> = thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
-        workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
-    });
-    out.sort_by_key(|(i, _)| *i);
-    out.into_iter().map(|(_, result)| result).collect()
-}
-
-pub fn run() -> Result<i32, String> {
-    let mut args = env::args().skip(1).peekable();
-    args.next_if_eq("fastfmt"); // invoked as `cargo fastfmt`
-    let mode = args.next_if(|a| matches!(a.as_str(), "shorten" | "candidates")).unwrap_or_default();
-    let (mut check, mut json, mut width) = (false, false, None);
-    let mut paths: Vec<PathBuf> = vec![];
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "-h" | "--help" => { println!("{USAGE}"); return Ok(0); }
-            "--json" if mode == "candidates" => json = true,
-            "--check" if mode != "candidates" => check = true,
-            "--width" if mode != "candidates" => {
-                width = Some(args.next().and_then(|w| w.parse().ok()).filter(|w| *w > 0).ok_or("--width requires a positive integer")?);
-            }
-            a if a.starts_with('-') => return Err(USAGE.into()),
-            _ => paths.push(a.into()),
-        }
-    }
-    let imports = if mode == "shorten" {
-        if paths.is_empty() { return Err(USAGE.into()); }
-        let file = paths.remove(0);
-        let src = fs::read_to_string(&file).map_err(in_file(&file))?;
-        Some(import_paths(&src).map_err(|e| format!("{}:{e}", file.display()))?)
-    } else { None };
-    if paths.is_empty() { paths.push(".".into()) }
-    let mut raw = vec![];
-    for path in &paths { rs_files(path, &mut raw)?; }
-    raw.sort();
-    let (mut seen, mut files) = (HashSet::new(), vec![]);
-    for f in raw { let canon = f.canonicalize().map_err(in_file(&f))?; if seen.insert(canon.clone()) { files.push((f, canon)); } }
-    if mode == "candidates" { print_candidates(&files.into_iter().map(|(f, _)| f).collect::<Vec<_>>(), json)?; return Ok(0); }
-    let (mut configs, mut widths) = (HashMap::new(), HashMap::new());
-    let jobs = files.iter().map(|(f, canon)| {
-        let config = config_for(canon, &mut configs).map_err(|e| format!("{}:{e}", f.display()))?;
-        let cfg_path = config_path(canon);
-        let w = width.unwrap_or_else(|| {
-            *widths.entry(cfg_path.clone())
-                .or_insert_with(|| fs::read_to_string(&cfg_path).ok().and_then(|s| toml_value(&s, "max_width")?.parse().ok()).unwrap_or(DEFAULT_WIDTH))
-        });
-        Ok((f, config, w, cfg_path))
-    }).collect::<Result<Vec<_>, String>>()?;
-    let plans = parallel(&jobs, |(f, config, w, _)| {
-        let src = fs::read_to_string(f).map_err(in_file(f))?;
-        let input = match &imports { Some(imports) => shorten_paths(&src, imports), None => Ok(src.clone()) };
-        let new = input.and_then(|input| fastfmt(&input, &config.edition, *w, config.join_comments)).map_err(|e| format!("{}:{e}", f.display()))?;
-        Ok((new != src).then_some((f, new)))
-    });
-    let changes: Vec<_> = plans.into_iter().filter_map(Result::transpose).collect::<Result<_, String>>()?;
-    // Plan every source edit before writing anything: a collision or parse error must not leave a partial refactor.
-    let dirty_configs = guard_rustfmt(jobs.iter().map(|(_, _, _, p)| p.clone()).collect(), check)?;
-    if check && (!changes.is_empty() || !dirty_configs.is_empty()) {
-        for f in dirty_configs { println!("would update {}", f.display()) }
-        for (f, _) in changes { println!("would reformat {}", f.display()) }
-        return Ok(1);
-    }
-    for (f, new) in changes { fs::write(f, new).map_err(in_file(f))?; }
-    Ok(0)
 }

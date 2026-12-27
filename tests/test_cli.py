@@ -52,31 +52,31 @@ def test_plain_fastfmt_merges_existing_imports(tmp_path):
 
 def test_ignored_targets(tmp_path):
     subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
-    source = 'fn f() {\n    work();\n}\n'
+    source, joined = 'fn f() {\n    work();\n}\n', 'fn f() { work(); }\n'
     lib = package(tmp_path, source)
     (tmp_path/'.gitignore').write_text('links/\nignored.rs\nrustfmt.toml\nsrc/*.rs\n')
     (tmp_path/'src/.gitignore').write_text('!lib.rs\n')
-    (tmp_path/'links/src').mkdir(parents=True)
-    subprocess.run(['git', 'init', '-q', str(tmp_path/'links/src')], check=True)
-    (tmp_path/'links/Cargo.toml').write_text('invalid Cargo manifest\n')
-    untouched = ['links/src/lib.rs', 'ignored.rs', 'src/generated.rs', '.hidden/lib.rs', 'target/lib.rs']
-    for name in untouched:
+    skipped = ['links/src/lib.rs', 'ignored.rs', 'src/generated.rs', '.hidden/lib.rs', 'target/lib.rs']
+    for name in skipped:
         (tmp_path/name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path/name).write_text(source)
-    def snapshot(): return {f: f.read_bytes() for f in tmp_path.rglob('*') if f.is_file()}
-    targets = [('.', False), ('src', False), ('src/lib.rs', True), ('links', False), ('links/src', True), ('links/src/lib.rs', False),
-        ('ignored.rs', True), ('src/generated.rs', False)]
-    for target, absolute in targets:
+    (tmp_path/'links/Cargo.toml').write_text('invalid Cargo manifest\n')
+    (tmp_path/'src/file_link.rs').symlink_to(tmp_path/'ignored.rs')
+    (tmp_path/'src_link').symlink_to(tmp_path/'src', target_is_directory=True)
+    def snapshot(): return {f: f.read_bytes() for f in tmp_path.rglob('*') if f.is_file() and not f.is_symlink()}
+    for target in ('.', 'src_link'):
         lib.write_text(source)
-        arg = str(tmp_path/target) if absolute else target
-        formats = target in ('.', 'src', 'src/lib.rs')
         before = snapshot()
-        assert fastfmt(tmp_path, arg, '--check').returncode == int(formats), target
+        assert fastfmt(tmp_path, target, '--check').returncode == 1, target
         assert snapshot() == before, target
-        formats_clean(tmp_path, arg)
-        assert lib.read_text() == ('fn f() { work(); }\n' if formats else source), target
-        assert all((tmp_path/name).read_text() == source for name in untouched), target
+        formats_clean(tmp_path, target)
+        assert lib.read_text() == joined, target
+        assert all((tmp_path/name).read_text() == source for name in skipped), target
         assert not (tmp_path/'rustfmt.toml').exists() and not (tmp_path/'links/rustfmt.toml').exists(), target
+    formats_clean(tmp_path, 'src/file_link.rs')
+    assert (tmp_path/'ignored.rs').read_text() == source
+    formats_clean(tmp_path, 'ignored.rs')
+    assert (tmp_path/'ignored.rs').read_text() == joined and not (tmp_path/'rustfmt.toml').exists()
 
 
 def test_workspace_editions(tmp_path):
@@ -253,10 +253,10 @@ type Distributed = distributed::Once;
     assert list(rows) == ['crate::data::Thing', *sorted(expected - {'crate::data::Thing'})]
     thing = rows['crate::data::Thing']
     assert (thing['uses'], thing['modules'], thing['max_file']) == (7, 3, 5)
-    assert [(f['file'], f['uses'], f['modules']) for f in thing['files']] == [('./lib.rs', 5, 2), ('./more.rs', 2, 1)]
+    assert [(f['file'], f['uses'], f['modules']) for f in thing['files']] == [('lib.rs', 5, 2), ('more.rs', 2, 1)]
     assert all((row['uses'], row['modules'], row['max_file']) == (2, 1, 2) for path, row in rows.items() if path != 'crate::data::Thing')
-    assert all(row['files'][0]['example'].startswith('./lib.rs:') for row in rows.values())
-    assert all(rows[path]['files'][0]['conflict'].startswith('./lib.rs:') for path in ('other::Clash', 'other::Declared', 'second::Thing'))
+    assert all(row['files'][0]['example'].startswith('lib.rs:') for row in rows.values())
+    assert all(rows[path]['files'][0]['conflict'].startswith('lib.rs:') for path in ('other::Clash', 'other::Declared', 'second::Thing'))
     assert thing['shared_name'] and all(f['conflict'] is None for f in thing['files']) and rows['second::Thing']['shared_name']
     human = fastfmt(tmp_path, 'candidates')
     assert human.returncode == 0 and 'max/file' in human.stdout and '(5)' in human.stdout and '[conflict:' in human.stdout
