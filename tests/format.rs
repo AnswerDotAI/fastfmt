@@ -59,7 +59,7 @@ fn rejects_conflicting_imports_and_items() {
         assert!(err.contains("`Native` conflicts"), "{err}");
     }
     let shared = import_paths("crate::float::Native\nother::Native").unwrap();
-    assert!(shorten_paths("type A = crate::float::Native; type B = other::Native;", &shared).unwrap_err().contains("both bind `Native`"));
+    assert!(shorten_paths("type A = crate::float::Native; type B = other::Native;", &shared).unwrap_err().contains("`Native` conflicts"));
     let src = "mod a { type T = crate::float::Native; } mod b { type T = other::Native; }";
     let out = shorten_paths(src, &shared).unwrap();
     assert!(out.contains("use crate::float::Native;") && out.contains("use other::Native;"));

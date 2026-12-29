@@ -1,7 +1,7 @@
 //! fastfmt: rustfmt followed by syntax-aware small-body joining and continuation packing. Meaningful multiline bodies and protected text remain boundaries; accepted edits remove existing breaks until no further compaction is possible.
 use pulldown_cmark::{Event, Options, Tag, TagEnd};
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display};
 use std::io::Write;
 use std::iter;
@@ -109,13 +109,13 @@ pub fn merge_imports(src: &str) -> String {
     apply(src, edits)
 }
 
-pub struct Import { path: String, name: String }
+pub struct Imports(HashSet<String>);
 
 fn binding_name(path: &str) -> &str { path.rsplit("::").next().unwrap().trim_start_matches("r#") }
 
 /// A newline-separated list of qualified paths. Short-name conflicts depend on where the paths are used.
-pub fn import_paths(src: &str) -> Result<Vec<Import>, String> {
-    let mut imports: Vec<Import> = vec![];
+pub fn import_paths(src: &str) -> Result<Imports, String> {
+    let mut imports = HashSet::new();
     for (line, path) in src.lines().enumerate().filter(|(_, p)| !p.trim().is_empty()) {
         let text = format!("use {};", path.trim());
         let tree = parse(&text);
@@ -124,22 +124,56 @@ pub fn import_paths(src: &str) -> Result<Vec<Import>, String> {
             n.kind() == "scoped_identifier" && n.child_by_field_name("name").is_some_and(|n| n.kind() == "identifier") && !text[n.byte_range()].contains('/')
         }).and_then(|n| path_text(n, &text)).filter(|_| !tree.root_node().has_error() && tree.root_node().named_child_count() == 1)
             .ok_or_else(|| format!("{}: expected a qualified path", line + 1))?;
-        let name = binding_name(&path).to_string();
-        if imports.iter().any(|i| i.path == path) { continue; }
-        imports.push(Import { path, name });
+        imports.insert(path);
     }
-    Ok(imports)
+    Ok(Imports(imports))
+}
+
+/// Names bound in one module scope: `Some(path)` for a unique explicit import, `None` for local items or conflicting bindings.
+struct Scope<'a>(HashMap<String, (Option<String>, Node<'a>)>);
+
+impl<'a> Scope<'a> {
+    fn bind(&mut self, name: String, path: Option<String>, node: Node<'a>) {
+        self.0.entry(name).and_modify(|(e, _)| { if *e != path { *e = None; } }).or_insert((path, node));
+    }
+
+    fn of(module: Node<'a>, src: &str) -> Self {
+        let mut scope = Self(HashMap::new());
+        for item in module.named_children(&mut module.walk()) {
+            if item.kind() == "use_declaration" { use_bindings(item.child_by_field_name("argument").unwrap(), "", src, &mut scope); continue; }
+            if item.kind() == "macro_definition" { continue; }
+            if let Some(n) = item.child_by_field_name("alias").or_else(|| item.child_by_field_name("name")) {
+                scope.bind(binding_name(&src[n.byte_range()]).to_string(), None, n);
+            }
+        }
+        scope
+    }
+
+    fn conflict(&self, path: &str) -> Option<Node<'a>> { self.0.get(binding_name(path)).filter(|(e, _)| e.as_deref() != Some(path)).map(|(_, n)| *n) }
+
+    fn add_imports(&mut self, hits: &[(String, Node<'a>)]) -> Result<String, String> {
+        let mut added = String::new();
+        for (path, node) in hits {
+            let name = binding_name(path);
+            if let Some(c) = self.conflict(path) { return Err(format!("{}: `{name}` conflicts with requested import `{path}`", Location::of(c))); }
+            self.0.entry(name.to_string()).or_insert_with(|| {
+                added.push_str(&format!("use {path};\n"));
+                (Some(path.clone()), *node)
+            });
+        }
+        Ok(added)
+    }
 }
 
 /// Flatten explicit imports, including groups, aliases and `self`; glob imports deliberately remain unresolved.
-fn use_bindings<'a>(node: Node<'a>, prefix: &str, src: &str, out: &mut Vec<(String, String, Node<'a>)>) {
+fn use_bindings<'a>(node: Node<'a>, prefix: &str, src: &str, scope: &mut Scope<'a>) {
     let qualify = |path: &str| if prefix.is_empty() || prefix == "::" { format!("{prefix}{path}") } else { format!("{prefix}::{path}") };
     match node.kind() {
-        "use_list" => { for child in node.named_children(&mut node.walk()) { use_bindings(child, prefix, src, out); } }
+        "use_list" => { for child in node.named_children(&mut node.walk()) { use_bindings(child, prefix, src, scope); } }
         "scoped_use_list" => {
             let path = node.child_by_field_name("path").and_then(|n| path_text(n, src)).unwrap_or_default();
             let prefix = if path.is_empty() { "::".to_string() } else { qualify(&path) };
-            use_bindings(node.child_by_field_name("list").unwrap(), &prefix, src, out);
+            use_bindings(node.child_by_field_name("list").unwrap(), &prefix, src, scope);
         }
         _ => {
             let alias = node.child_by_field_name("alias");
@@ -147,7 +181,7 @@ fn use_bindings<'a>(node: Node<'a>, prefix: &str, src: &str, out: &mut Vec<(Stri
             let Some(path) = path_text(target, src) else { return };
             let path = if path == "self" { prefix.to_string() } else { qualify(&path) };
             let name = binding_name(alias.map(|a| &src[a.byte_range()]).unwrap_or(&path));
-            out.push((name.to_string(), path, alias.unwrap_or(node)));
+            scope.bind(name.to_string(), Some(path), alias.unwrap_or(node));
         }
     }
 }
@@ -177,60 +211,29 @@ fn walk_paths<'a>(module: Node<'a>, src: &str, mut f: impl FnMut(Node<'a>, Strin
     });
 }
 
-fn module_bindings<'a>(module: Node<'a>, src: &str) -> Vec<(String, String, Node<'a>)> {
-    let mut bindings = vec![];
-    for item in module.named_children(&mut module.walk()) {
-        if item.kind() == "use_declaration" {
-            use_bindings(item.child_by_field_name("argument").unwrap(), "", src, &mut bindings);
-        } else if item.kind() != "macro_definition" {
-            if let Some(name) = item.child_by_field_name("alias").or_else(|| item.child_by_field_name("name")) {
-                bindings.push((binding_name(&src[name.byte_range()]).to_string(), String::new(), name));
-            }
-        }
-    }
-    bindings
-}
-
-fn import_conflict<'a>(path: &str, bindings: &[(String, String, Node<'a>)]) -> Option<Node<'a>> {
-    let name = binding_name(path);
-    bindings.iter().find(|(bound, target, _)| bound == name && target != path).map(|(_, _, node)| *node)
+/// Byte offset after inner docs/attributes where new `use` declarations go, keeping outer docs/attributes attached to their item.
+fn import_insert_byte(module: Node) -> usize {
+    let header = |n: Node| matches!(n.kind(), "shebang" | "inner_attribute_item") || n.kind().contains("comment") && n.child_by_field_name("outer").is_none();
+    module.named_children(&mut module.walk()).find(|&n| !header(n)).unwrap().start_byte()
 }
 
 /// Explicit, syntax-only refactoring. The caller is responsible for resolution, cfgs, shadowing and trait lookup effects.
-pub fn shorten_paths(src: &str, imports: &[Import]) -> Result<String, String> {
+pub fn shorten_paths(src: &str, imports: &Imports) -> Result<String, String> {
     let tree = parse(src);
     let mut edits = vec![];
     for module in path_modules(tree.root_node())? {
-        let mut used = vec![None; imports.len()];
+        let mut hits = vec![];
         walk_paths(module, src, |n, path| {
-            if let Some(i) = imports.iter().position(|i| i.path == path) {
-                let name = imports[i].path.rsplit("::").next().unwrap();
-                edits.push((n.byte_range(), name.to_string()));
-                used[i].get_or_insert(n);
-                return false;
-            }
-            true
+            if !imports.0.contains(&path) { return true; }
+            edits.push((n.byte_range(), path.rsplit("::").next().unwrap().to_string()));
+            hits.push((path, n));
+            false
         });
-        let bindings = module_bindings(module, src);
-        let mut added = String::new();
-        let mut requested = HashMap::new();
-        for (import, node) in imports.iter().zip(used) {
-            let Some(node) = node else { continue };
-            if let Some(previous) = requested.insert(&import.name, &import.path) {
-                return Err(format!("{}: {} and {previous} both bind `{}` in this module", Location::of(node), import.path, import.name));
-            }
-            if let Some(node) = import_conflict(&import.path, &bindings) {
-                return Err(format!("{}: `{}` conflicts with requested import `{}`", Location::of(node), import.name, import.path));
-            }
-            let existing = bindings.iter().any(|(name, path, _)| name == &import.name && path == &import.path);
-            if !existing { added.push_str(&format!("use {};\n", import.path)); }
-        }
+        if hits.is_empty() { continue; }
+        let added = Scope::of(module, src).add_imports(&hits)?;
         if !added.is_empty() {
-            // Leave inner docs/attributes first, and keep outer docs/attributes attached to their item.
-            let first = module.named_children(&mut module.walk()).find(|n| {
-                !matches!(n.kind(), "shebang" | "inner_attribute_item") && !(n.kind().contains("comment") && n.child_by_field_name("outer").is_none())
-            }).unwrap();
-            edits.push((first.start_byte()..first.start_byte(), added));
+            let at = import_insert_byte(module);
+            edits.push((at..at, added));
         }
     }
     Ok(apply(src, edits))
@@ -274,14 +277,15 @@ fn file_candidates(file: &Path, src: &str) -> Result<HashMap<String, FileUses>, 
     let tree = parse(src);
     let mut found: HashMap<String, FileUses> = HashMap::new();
     for module in path_modules(tree.root_node()).map_err(|e| format!("{}: {e}", file.display()))? {
-        let bindings = module_bindings(module, src);
         let mut counts = HashMap::new();
         walk_paths(module, src, |node, path| {
             if let Some(path) = candidate_path(node, &path) { counts.entry(path.to_string()).or_insert((0, node)).0 += 1; return false; }
             true
         });
+        if counts.is_empty() { continue; }
+        let scope = Scope::of(module, src);
         for (path, (uses, node)) in counts {
-            let conflict = import_conflict(&path, &bindings).map(Location::of);
+            let conflict = scope.conflict(&path).map(Location::of);
             found.entry(path).and_modify(|f| {
                 f.uses += uses;
                 f.modules += 1;
