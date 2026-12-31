@@ -181,6 +181,10 @@ fn compacts_call_scaffolding() {
     assert_eq!(stable(src, 100), src);
     let src = "fn f() {\n    g(\n{\n    a();\n\n    b();\n},\n    );\n}\n";
     assert_eq!(compact(src, 160), "fn f() {\n    g({\n        a();\n\n        b();\n    });\n}\n");
+    let arm_closure = "fn f() {\n    outer(a_very_long_first_argument_to_push_the_outer_call_well_past_one_hundred_and_twenty_columns, match k {\n        A => |x| {\n            work(x)\n        },\n        B => |x| x,\n    });\n}\n";
+    assert!(compact(arm_closure, 160).contains("A => |x| { work(x) },"));
+    let standalone = format!("fn f() {{\n    let {} = |x| {{\n        work(x)\n    }};\n}}\n", "long_name_".repeat(11));
+    assert!(compact(&standalone, 160).contains("= |x| { work(x) };"));
 }
 
 #[test]
@@ -284,6 +288,8 @@ register(m, "minimum_add", "The min-plus product of each pair of real matrices: 
         out.contains("    a: usize, b: usize,\n    /// Existing input.\n    #[serde(default)] existing: bool, // Keep on this line.\n    c: usize, d: usize"),
         "{out}"
     );
+    let attr_island = "struct S {\n    #[attr(\n        \"a\nb\"\n    )]\n    a: usize,\n    b: usize,\n}\n";
+    assert_eq!(compact(attr_island, 160), "struct S {\n    #[attr(\n        \"a\nb\"\n    )] a: usize, b: usize\n}\n");
 }
 
 #[test]
