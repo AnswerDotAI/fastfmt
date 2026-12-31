@@ -36,6 +36,14 @@ fn apply(src: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
     out
 }
 
+/// Parse `src`, walk its syntax tree collecting edits, and apply them; returns `None` when no edit is produced.
+fn rewrite(src: &str, mut f: impl FnMut(Node<'_>, &mut Vec<(Range<usize>, String)>) -> bool) -> Option<String> {
+    let tree = parse(src);
+    let mut edits = vec![];
+    walk(tree.root_node(), |n| f(n, &mut edits));
+    (!edits.is_empty()).then(|| apply(src, edits))
+}
+
 /// The segments of a plain path, excluding whitespace and comments. Generic/qualified types are not plain paths.
 fn path_text(node: Node, src: &str) -> Option<String> {
     match node.kind() {
@@ -257,10 +265,7 @@ pub struct Candidate { pub path: String, pub uses: usize, pub modules: usize, pu
 
 /// Types import directly; qualified free-function calls suggest their parent module, never an associated method.
 fn candidate_path<'a>(node: Node, path: &'a str) -> Option<&'a str> {
-    let type_name = |name: &str| {
-        let name = binding_name(name);
-        !name.contains('_') && name.chars().next().is_some_and(char::is_uppercase)
-    };
+    let type_name = |name: &str| { let name = binding_name(name); !name.contains('_') && name.chars().next().is_some_and(char::is_uppercase) };
     let mut segments = path.rsplit("::");
     let name = segments.next().unwrap();
     let typed_prefix = segments.any(type_name);
@@ -375,11 +380,11 @@ fn simple_macro_body(node: Node) -> bool {
     semicolons <= 1
 }
 
-fn multiline_body(node: Node, src: &str) -> bool {
+fn multiline_body(node: Node) -> bool {
     matches!(
         node.kind(),
         "block" | "match_block" | "field_declaration_list" | "enum_variant_list" | "declaration_list" | "array_expression" | "use_list" | "token_tree"
-    ) && src[node.byte_range()].contains('\n')
+    ) && !one_row(node)
 }
 
 /// Whether `comma` ends its list, so that joining the lines can drop it. The comma of a one-element tuple stays.
@@ -393,61 +398,65 @@ fn optional_comma(comma: Node) -> bool {
     next.is_some_and(|n| matches!(n.kind(), ")" | "]" | "}" | "block" | "declaration_list"))
 }
 
-/// One syntax scan supplies both small-body joining and continuation packing.
-struct Layout<'a> {
-    node: Node<'a>, src: &'a str, prefix: &'a str, suffix: &'a str, tight: bool, islands: Vec<Node<'a>>, protected: Vec<Node<'a>>, commas: Vec<usize>,
-    openings: Vec<usize>
+fn is_protected(node: Node) -> bool { node.kind().contains("comment") || node.child_count() == 0 && !one_row(node) }
+
+fn has_protected(node: Node) -> bool {
+    let mut found = false;
+    walk(node, |n| { found |= is_protected(n); !found });
+    found
 }
 
+/// Remove only optional syntax commas; opaque macro groups retain every token.
+fn strip_commas(src: &str, range: Range<usize>, commas: &[usize]) -> String {
+    let mut text = src[range.clone()].to_string();
+    for &pos in commas.iter().rev() { if range.contains(&pos) { text.remove(pos - range.start); } }
+    text
+}
+
+fn flatten(text: &str, tight: bool) -> String {
+    let mut out = String::new();
+    pack_lines(text, &mut out, usize::MAX, tight, &[]);
+    out
+}
+
+fn fits_line(src: &str, node: Node, text: &str, width: usize) -> bool {
+    let (s, e) = (node.start_byte(), node.end_byte());
+    s - line_start(src, s) + text.len() + line_end(src, e) - e <= width
+}
+
+/// One syntax scan supplies both small-body joining and continuation packing.
+struct Layout<'a> { src: &'a str, tight: bool, islands: Vec<Node<'a>>, field_comments: Vec<Node<'a>>, commas: Vec<usize>, openings: Vec<usize> }
+
 impl<'a> Layout<'a> {
-    fn new(node: Node<'a>, src: &'a str) -> Self {
-        let (start, end) = (node.start_byte(), node.end_byte());
-        let mut layout = Self { node, src, prefix: &src[line_start(src, start)..start], suffix: &src[end..line_end(src, end)],
-            tight: matches!(node.kind(), "use_declaration" | "use_list"), islands: vec![], protected: vec![], commas: vec![], openings: vec![] };
+    fn scan(node: Node<'a>, src: &'a str, skip_islands: bool) -> Option<Self> {
+        let mut layout = Self { src, tight: matches!(node.kind(), "use_declaration" | "use_list"), islands: vec![], field_comments: vec![], commas: vec![],
+            openings: vec![] };
+        let (fields, mut blocked) = (node.kind() == "field_declaration_list", false);
         walk(node, |n| {
-            if n != node && multiline_body(n, src) && layout.islands.last().is_none_or(|b| b.end_byte() <= n.start_byte()) { layout.islands.push(n); }
-            if n.kind().contains("comment") { layout.protected.push(n); return false; }
-            if n.child_count() == 0 && src[n.byte_range()].contains('\n') { layout.protected.push(n); }
+            if blocked { return false; }
+            if skip_islands && n != node && multiline_body(n) { layout.islands.push(n); return false; }
+            if fields && n.kind().contains("comment") { layout.field_comments.push(n); return false; }
+            if is_protected(n) { blocked = true; return false; }
             if matches!(n.kind(), "parameters" | "arguments") && src.as_bytes().get(n.start_byte() + 1) == Some(&b'\n') {
                 layout.openings.push(n.start_byte() + 1);
             }
             if n.kind() == "," && optional_comma(n) { layout.commas.push(n.start_byte()); }
             true
         });
-        layout
-    }
-
-    /// Remove only optional syntax commas; opaque macro groups retain every token.
-    fn text(&self, range: Range<usize>) -> String {
-        let mut text = self.src[range.clone()].to_string();
-        for &pos in self.commas.iter().rev() { if range.contains(&pos) { text.remove(pos - range.start); } }
-        text
+        (!blocked).then_some(layout)
     }
 
     /// Pack `range` onto `out`, keeping an argument/parameter opening break in it when the rest cannot follow on the current line.
     fn pack(&self, range: Range<usize>, out: &mut String, width: usize, suffix: &str) {
-        let commented_fields = self.node.kind() == "field_declaration_list" && !self.protected.is_empty();
-        let text = if commented_fields { self.src[range.clone()].to_string() } else { self.text(range.clone()) } + suffix;
+        let text = strip_commas(self.src, range.clone(), if self.field_comments.is_empty() { &self.commas } else { &[] }) + suffix;
         let line = |pos: usize| self.src[range.start..pos].matches('\n').count();
-        let opening = self.openings.iter().find(|p| range.contains(p)).filter(|_| last_line(out).len() + self.flatten(&text).len() > width);
+        let opening = self.openings.iter().find(|p| range.contains(p)).filter(|_| last_line(out).len() + flatten(&text, self.tight).len() > width);
         let mut kept: Vec<_> = opening.map(|&p| line(p) + 1).into_iter().collect();
-        if commented_fields {
-            for comment in self.protected.iter().filter(|n| range.contains(&n.start_byte())) {
-                kept.extend(line(comment.start_byte())..=line(comment.end_byte()) + usize::from(comment.end_position().column != 0));
-            }
+        for comment in self.field_comments.iter().filter(|n| range.contains(&n.start_byte())) {
+            kept.extend(line(comment.start_byte())..=line(comment.end_byte()) + usize::from(comment.end_position().column != 0));
         }
         pack_lines(&text, out, width, self.tight, &kept);
     }
-
-    fn flatten(&self, text: &str) -> String {
-        let mut out = String::new();
-        pack_lines(text, &mut out, usize::MAX, self.tight, &[]);
-        out
-    }
-
-    fn flat(&self) -> String { self.flatten(&self.text(self.node.byte_range())) }
-
-    fn fits(&self, text: &str, width: usize) -> bool { self.prefix.len() + text.len() + self.suffix.len() <= width }
 }
 
 /// Greedily erase existing continuation breaks, never introducing a breakpoint or splitting a token. The lines numbered in `kept` stay on their own.
@@ -473,12 +482,12 @@ fn pack_lines(text: &str, out: &mut String, width: usize, tight_braces: bool, ke
     }
 }
 
-/// The enclosing call/chain, including outer calls and expression wrappers but not the containing statement or block.
-fn call_context(mut node: Node) -> Node {
-    let mut context = node;
+/// The enclosing call/chain, including outer calls and expression wrappers but not the containing statement, block, or match arm.
+fn call_context(mut node: Node) -> Option<Node> {
+    let mut context = None;
     while let Some(parent) = node.parent() {
-        if matches!(parent.kind(), "block" | "let_declaration" | "expression_statement") { break; }
-        if parent.kind() == "call_expression" { context = parent; }
+        if matches!(parent.kind(), "block" | "match_arm" | "let_declaration" | "expression_statement") { break; }
+        if parent.kind() == "call_expression" { context = Some(parent); }
         node = parent;
     }
     context
@@ -487,8 +496,9 @@ fn call_context(mut node: Node) -> Node {
 /// Whether a closure body's enclosing call/chain fits the compact width; other nodes always pass.
 fn closure_fits(node: Node, src: &str, width: usize) -> bool {
     if node.kind() != "block" || node.parent().is_none_or(|p| p.kind() != "closure_expression") { return true; }
-    let context = Layout::new(call_context(node), src);
-    context.protected.is_empty() && context.fits(&context.flat(), width.min(COMPACT_WIDTH))
+    let Some(context) = call_context(node) else { return true };
+    Layout::scan(context, src, false)
+        .is_some_and(|l| fits_line(src, context, &flatten(&strip_commas(src, context.byte_range(), &l.commas), l.tight), width.min(COMPACT_WIDTH)))
 }
 
 fn reindent(body: &str, old: usize, new: usize, out: &mut String) {
@@ -506,24 +516,23 @@ fn reindent(body: &str, old: usize, new: usize, out: &mut String) {
 
 /// `node` with existing breaks removed around preserved multiline islands, or None when no break can go.
 fn compacted(node: Node, src: &str, width: usize) -> Option<String> {
+    if one_row(node) { return None; }
     let text = &src[node.byte_range()];
-    if !text.contains('\n') { return None; }
     let shape = shape(node)?;
-    let layout = Layout::new(node, src);
-    let in_island = |n: &Node| layout.islands.iter().any(|island| island.byte_range().contains(&n.start_byte()));
-    let field_comment = |n: &Node| node.kind() == "field_declaration_list" && n.kind().contains("comment");
-    if !layout.protected.iter().all(|n| field_comment(n) || in_island(n)) { return None; }
-    let flat = (layout.protected.is_empty() && layout.islands.is_empty()).then(|| layout.flat()).filter(|flat| layout.fits(flat, width));
+    let layout = Layout::scan(node, src, true)?;
+    let flat = (layout.field_comments.is_empty() && layout.islands.is_empty())
+        .then(|| flatten(&strip_commas(src, node.byte_range(), &layout.commas), layout.tight)).filter(|flat| fits_line(src, node, flat, width));
     if shape == Shape::Body { return flat.filter(|flat| flat.len() <= COMPACT_WIDTH && closure_fits(node, src, width)); }
     if flat.is_some() && node.kind() != "token_tree" { return flat; }
     if matches!(node.kind(), "match_block" | "enum_variant_list") && !layout.islands.is_empty() { return None; }
+    let prefix = &src[line_start(src, node.start_byte())..node.start_byte()];
     // A list keeps its first and last lines.
     let (mut start, end, suffix) = if shape == Shape::List {
         let (first, last) = (text.find('\n')?, text.rfind('\n')?);
         if first == last { return None; }
         (node.start_byte() + first + 1, node.start_byte() + last, "")
-    } else { (node.start_byte(), node.end_byte(), layout.suffix) };
-    let mut out = layout.prefix.to_string() + &src[node.start_byte()..start];
+    } else { (node.start_byte(), node.end_byte(), &src[node.end_byte()..line_end(src, node.end_byte())]) };
+    let mut out = prefix.to_string() + &src[node.start_byte()..start];
     for island in &layout.islands {
         // An island that crosses a list's first or last line can't stay intact.
         if island.start_byte() < start || island.end_byte() > end { return None; }
@@ -531,27 +540,15 @@ fn compacted(node: Node, src: &str, width: usize) -> Option<String> {
         let close = island.end_byte() - 1;
         let old = indent_width(&src[line_start(src, close)..close]);
         let new = if island.parent().is_some_and(|p| p.kind().ends_with("_item")) { old } else { indent_width(last_line(&out)) };
-        if new != old && layout.protected.iter().any(|p| island.byte_range().contains(&p.start_byte())) { return None; }
+        if new != old && has_protected(*island) { return None; }
         reindent(&src[island.start_byte() + 1..close], old, new, &mut out);
         start = close;
     }
     layout.pack(start..end, &mut out, width, suffix);
     out.truncate(out.len() - suffix.len());
-    let out = out[layout.prefix.len()..].to_string() + &src[end..node.end_byte()];
+    let out = out[prefix.len()..].to_string() + &src[end..node.end_byte()];
     // Strict newline removal makes the fixpoint monotonic; indentation-only edits are declined.
     (out.matches('\n').count() < text.matches('\n').count()).then_some(out)
-}
-
-/// Apply nonoverlapping top-down candidates; their children are reconsidered in later rounds.
-fn compact_round(src: &str, width: usize) -> String {
-    let tree = parse(src);
-    let mut edits = vec![];
-    walk(tree.root_node(), |n| {
-        let Some(text) = compacted(n, src, width) else { return true };
-        edits.push((n.byte_range(), text));
-        false
-    });
-    apply(src, edits)
 }
 
 fn statement_if(node: Node) -> bool {
@@ -565,10 +562,8 @@ fn statement_if(node: Node) -> bool {
 }
 
 /// Separate compact branch runs, keeping multiline branch braces attached to their else.
-fn format_elses(src: &str, width: usize) -> String {
-    let tree = parse(src);
-    let mut edits = vec![];
-    walk(tree.root_node(), |n| {
+fn format_elses(src: &str, width: usize) -> Option<String> {
+    rewrite(src, |n, edits| {
         if n.kind() != "if_expression" || n.parent().is_some_and(|p| p.kind() == "else_clause") { return true; }
         let statement = statement_if(n);
         if !statement && one_row(n) && n.end_position().column + line_end(src, n.end_byte()) - n.end_byte() <= width { return true; }
@@ -587,8 +582,7 @@ fn format_elses(src: &str, width: usize) -> String {
             branch = next;
         }
         true
-    });
-    apply(src, edits)
+    })
 }
 
 fn attr_decl(node: Node) -> bool {
@@ -599,10 +593,8 @@ fn attr_decl(node: Node) -> bool {
 }
 
 /// Join contiguous single-line outer attributes onto a following single-line bodyless declaration when the line fits `width`.
-fn join_attrs(src: &str, width: usize) -> String {
-    let tree = parse(src);
-    let mut edits = vec![];
-    walk(tree.root_node(), |n| {
+fn join_attrs(src: &str, width: usize) -> Option<String> {
+    rewrite(src, |n, edits| {
         if matches!(n.kind(), "macro_definition" | "token_tree") { return false; }
         if !attr_decl(n) || !one_row(n) { return true; }
         let is_attribute = |n: &Node| n.kind() == "attribute_item";
@@ -618,18 +610,18 @@ fn join_attrs(src: &str, width: usize) -> String {
         let len = indent.len() + joined.len() + line_end(src, n.end_byte()) - n.start_byte();
         if indent.trim().is_empty() && !blank_line && len <= width { edits.push((range, joined)); }
         false
-    });
-    apply(src, edits)
+    })
 }
 
 pub fn compact(src: &str, width: usize) -> String {
     let mut cur = src.to_string();
-    loop {
-        let next = compact_round(&cur, width);
-        if next == cur { break; }
-        cur = next;
-    }
-    join_attrs(&format_elses(&cur, width), width)
+    while let Some(next) = rewrite(&cur, |n, edits| {
+        let Some(text) = compacted(n, &cur, width) else { return true };
+        edits.push((n.byte_range(), text));
+        false
+    }) { cur = next; }
+    if let Some(next) = format_elses(&cur, width) { cur = next; }
+    join_attrs(&cur, width).unwrap_or(cur)
 }
 
 struct CommentLine<'a> { start: usize, body: usize, end: usize, prefix: &'a str }

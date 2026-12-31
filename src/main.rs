@@ -1,12 +1,12 @@
 use fastfmt::{candidates, fastfmt, guarded_config, import_paths, rustfmt_max_width, shorten_paths, Candidate, FileUses, Location};
+use rayon::prelude::*;
 use rgapi::{FindOptions, WalkOptions};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{env, fs, io, iter, thread};
+use std::{env, fs, io};
 
 const USAGE: &str = "usage: cargo fastfmt [--check] [--width N] [PATH ...]
        cargo fastfmt shorten IMPORTS_FILE [--check] [--width N] [PATH ...]
@@ -96,24 +96,6 @@ fn guard_rustfmt(configs: BTreeMap<PathBuf, io::Result<String>>, check: bool) ->
     Ok(dirty)
 }
 
-/// Apply `f` to each item on all cores, since most of the time goes to one rustfmt process per file. Results keep their order.
-fn parallel<'a, T: Sync, R: Send>(items: &'a [T], f: impl Fn(&'a T) -> R + Sync) -> Vec<R> {
-    let next = AtomicUsize::new(0);
-    let threads = thread::available_parallelism().map_or(1, usize::from).min(items.len());
-    let work = || {
-        iter::from_fn(|| {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            items.get(i).map(|item| (i, f(item)))
-        }).collect::<Vec<_>>()
-    };
-    let mut out: Vec<_> = thread::scope(|scope| {
-        let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
-        workers.into_iter().flat_map(|worker| worker.join().unwrap()).collect()
-    });
-    out.sort_by_key(|(i, _)| *i);
-    out.into_iter().map(|(_, result)| result).collect()
-}
-
 fn parse_args() -> Result<Option<(Mode, Vec<PathBuf>)>, String> {
     let mut args = env::args().skip(1).peekable();
     args.next_if_eq("fastfmt"); // invoked as `cargo fastfmt`
@@ -175,12 +157,12 @@ fn run() -> Result<i32, String> {
                 let w = width.unwrap_or_else(|| rustfmt_max_width(cfg_src.as_deref().unwrap_or("")));
                 Ok((f, config, w))
             }).collect::<Result<Vec<_>, String>>()?;
-            let plans = parallel(&jobs, |(f, config, w)| {
+            let plans: Vec<_> = jobs.par_iter().map(|(f, config, w)| {
                 let src = fs::read_to_string(f).map_err(in_file(f))?;
                 let input = match &imports { Some(imports) => shorten_paths(&src, imports), None => Ok(src.clone()) };
                 let new = input.and_then(|input| fastfmt(&input, &config.edition, *w, config.join_comments)).map_err(|e| format!("{}:{e}", f.display()))?;
                 Ok((new != src).then_some((f, new)))
-            });
+            }).collect();
             let changes: Vec<_> = plans.into_iter().filter_map(Result::transpose).collect::<Result<_, String>>()?;
             // Plan every source edit before writing anything: a collision or parse error must not leave a partial refactor.
             let dirty_configs = guard_rustfmt(rustfmt_configs, check)?;
