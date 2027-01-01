@@ -627,7 +627,7 @@ pub fn compact(src: &str, width: usize) -> String {
 struct CommentLine<'a> { start: usize, body: usize, end: usize, prefix: &'a str }
 
 /// Source ranges covering soft breaks and the following comment/container prefixes.
-fn comment_joins(src: &str, lines: &[CommentLine]) -> Vec<std::ops::Range<usize>> {
+fn comment_joins(src: &str, lines: &[CommentLine]) -> Vec<Range<usize>> {
     let mut markdown = String::new();
     let mut offsets = vec![];
     for line in lines {
@@ -635,29 +635,27 @@ fn comment_joins(src: &str, lines: &[CommentLine]) -> Vec<std::ops::Range<usize>
         markdown.push_str(&src[line.body..line.end]);
         markdown.push('\n');
     }
-    let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options = Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_GFM;
     let mut edits = vec![];
-    let mut quotes = 0;
     let mut heading = false;
-    for (event, range) in pulldown_cmark::Parser::new_ext(&markdown, options).into_offset_iter() {
+    let mut events = pulldown_cmark::Parser::new_ext(&markdown, options).into_offset_iter().peekable();
+    while let Some((event, range)) = events.next() {
         match event {
-            Event::Start(Tag::BlockQuote(_)) => quotes += 1,
-            Event::End(TagEnd::BlockQuote(_)) => quotes -= 1,
             Event::Start(Tag::Heading { .. }) => heading = true,
             Event::End(TagEnd::Heading(_)) => heading = false,
             Event::SoftBreak if !heading => {
                 let i = offsets.partition_point(|&offset| offset <= range.start) - 1;
-                let line = &lines[i];
-                let next = &lines[i + 1];
+                let (line, next) = (&lines[i], &lines[i + 1]);
                 let start = line.body + src[line.body..line.end].trim_end_matches([' ', '\t']).len();
-                let mut content = &src[next.body..next.end];
-                for _ in 0..quotes {
-                    content = content.trim_start_matches([' ', '\t']);
-                    let Some(rest) = content.strip_prefix('>') else { break };
-                    content = rest;
-                }
-                content = content.trim_start_matches([' ', '\t']);
-                edits.push(start..next.end - content.len());
+                let next_offset = offsets[i + 1];
+                let next_end = next_offset + (next.end - next.body);
+                let end = match events.peek().map(|(_, r)| r.start).filter(|&s| (next_offset..=next_end).contains(&s)) {
+                    // pulldown-cmark starts backslash-escaped punctuation after `\`; step back onto it.
+                    Some(s) => next.body + (s - usize::from(s > next_offset && markdown.as_bytes()[s - 1] == b'\\') - next_offset),
+                    // Only `Event::End` spans from an earlier line (`r.start < next_offset`); no inline closer is `>`.
+                    None => next.end - src[next.body..next.end].trim_start_matches([' ', '\t', '>']).len(),
+                };
+                edits.push(start..end);
             }
             _ => {}
         }
@@ -677,18 +675,14 @@ pub fn join_comment_lines(src: &str) -> String {
         let end = end - usize::from(src[..end].ends_with('\r'));
         let marker = if node.child_by_field_name("outer").is_some() || node.child_by_field_name("inner").is_some() { 3 } else { 2 };
         let prefix_end = node.start_byte() + marker;
+        if marker == 2 && src[prefix_end..end].starts_with('/') { return false; }
         let body = prefix_end + usize::from(src[prefix_end..end].starts_with(' '));
         comments.push(CommentLine { start, body, end, prefix: &src[start..prefix_end] });
         false
     });
     let mut edits = vec![];
-    let mut start = 0;
-    while start < comments.len() {
-        let mut end = start + 1;
-        while end < comments.len() && comments[end].prefix == comments[start].prefix
-            && matches!(&src[comments[end - 1].end..comments[end].start], "\n" | "\r\n") { end += 1; }
-        if end - start > 1 { edits.extend(comment_joins(src, &comments[start..end])); }
-        start = end;
+    for group in comments.chunk_by(|a, b| a.prefix == b.prefix && matches!(&src[a.end..b.start], "\n" | "\r\n")) {
+        if group.len() > 1 { edits.extend(comment_joins(src, group)); }
     }
     apply(src, edits.into_iter().map(|range| (range, " ".to_string())).collect())
 }
